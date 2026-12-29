@@ -1,0 +1,12 @@
+.venv/
+.webview/
+_dl/
+tools/
+library/
+__pycache__/
+*.py[cod]
+*.db
+*.db-shm
+*.db-wal
+*.part
+BookForge.exe

@@ -1,0 +1,123 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BookForge</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body data-theme="dark">
+<aside id="sidebar">
+  <div class="brand"><i data-icon="books"></i>BookForge<button id="collapse" title="Hide sidebar (Ctrl+B)" data-icon="panel"></button></div>
+  <button id="add" class="primary" data-icon="plus">Add books</button>
+  <input id="files" type="file" multiple hidden>
+  <label class="field"><i data-icon="search"></i><input id="filter" type="search" placeholder="Search library" aria-label="Search library"></label>
+  <button id="home" data-icon="grid">All books<span id="count"></span></button>
+  <nav id="list" aria-label="Books"></nav>
+  <footer><i data-icon="theme"></i><select id="theme" aria-label="Theme">
+    <option value="dark">Dark</option><option value="light">Light</option><option value="sepia">Sepia</option>
+  </select></footer>
+</aside>
+<button id="scrim" aria-label="Dismiss sidebar"></button>
+<main>
+  <header>
+    <button id="expand" title="Show sidebar (Ctrl+B)" data-icon="panel"></button>
+    <button id="back" data-icon="grid" title="Back to library (Esc)">Library</button>
+    <span id="title"></span>
+    <button id="commands" title="Commands (Ctrl+K)" data-icon="command"><span>Commands</span><kbd>Ctrl K</kbd></button>
+  </header>
+  <section id="library" hidden>
+    <div id="empty">
+      <button id="drop">
+        <svg viewBox="0 0 120 94" width="120" height="94" fill="none" aria-hidden="true">
+          <g stroke="currentColor" stroke-width="1.6">
+            <g transform="rotate(-17 55 75)"><rect x="21" y="16" width="48" height="64" rx="5" fill="var(--hover)"/><path d="M29 16v64"/></g>
+            <g transform="rotate(17 65 75)"><rect x="51" y="16" width="48" height="64" rx="5" fill="var(--panel)"/><path d="M89 16v64"/></g>
+            <rect x="35" y="9" width="50" height="68" rx="5" fill="var(--tint)" stroke="var(--accent)"/>
+            <path d="M43 9v60M85 69H40a4 4 0 0 0 0 8M55 40l9-9 9 9m-9-9v21" stroke="var(--accent)" stroke-linejoin="round"/>
+          </g>
+        </svg>
+        <strong>Drop books here</strong>
+        <span>Read ebooks, comics, documents and images. Convert to any format on demand.</span>
+        <span class="primary" data-icon="plus">Choose files</span>
+      </button>
+      <div class="local" data-icon="lock">Your files stay on this device</div>
+    </div>
+    <div id="shelf" hidden>
+      <div class="heading"><h1 id="heading">All books</h1><button id="more" data-icon="plus">Add books</button></div>
+      <div id="grid"></div>
+    </div>
+    <details><summary>Supported formats</summary><div id="formats"></div></details>
+  </section>
+  <section id="reader" hidden>
+    <div class="toolbar">
+      <button id="toggle-side" title="Contents and search (Ctrl+F)" data-icon="contents">Contents</button>
+      <div class="group"><input id="page" type="number" min="1" title="Page"><span id="total"></span><button id="toolbar-bookmark" type="button" class="icon-btn" title="Bookmark page (Ctrl+D / B)" aria-label="Bookmark page" data-icon="bookmark"></button></div>
+      <div class="group">
+        <button id="zoom-out" title="Zoom out (-)" data-icon="minus"></button>
+        <button id="zoom-fit" title="Fit width (0)">Fit</button>
+        <button id="zoom-in" title="Zoom in (+)" data-icon="plus"></button>
+      </div>
+      <button id="convert-open" type="button" data-icon="convert" title="Convert &amp; export"><span>Convert</span><span id="convert-badge" class="convert-badge" hidden></span></button>
+    </div>
+    <div id="body">
+      <aside id="side" hidden>
+        <form id="search" class="field"><input id="query" type="search" placeholder="Search in book" aria-label="Search in book"><button title="Search" data-icon="search"></button></form>
+        <div id="results" aria-live="polite"></div>
+        <div class="side-head">
+          <h2 id="bookmarks-heading">Bookmarks</h2>
+          <button id="bookmark-add" type="button" class="side-action" title="Bookmark current page (Ctrl+D / B)">+ Bookmark</button>
+        </div>
+        <form id="bookmark-form" class="bookmark-form" hidden>
+          <input id="bookmark-label" type="text" placeholder="Label (optional)" aria-label="Bookmark label" maxlength="120" autocomplete="off">
+          <div class="bookmark-form-actions">
+            <span id="bookmark-page-hint"></span>
+            <button type="button" id="bookmark-cancel" class="btn-ghost">Cancel</button>
+            <button type="submit" class="btn-accent">Save</button>
+          </div>
+        </form>
+        <div id="bookmarks"></div>
+        <h2>Contents</h2>
+        <nav id="toc"></nav>
+      </aside>
+      <div id="pages" tabindex="0" aria-label="Book pages"></div>
+    </div>
+  </section>
+</main>
+<div id="transfers" aria-label="Uploads"></div>
+<div id="toasts" role="status"></div>
+<div id="overlay" data-icon="plus">Drop files to add them to your library</div>
+<dialog id="palette" aria-label="Commands">
+  <label class="field"><i data-icon="search"></i><input id="command" placeholder="Search books and commands" autocomplete="off" autofocus><kbd>Esc</kbd></label>
+  <div id="choices"></div>
+</dialog>
+<dialog id="confirm">
+  <h1>Remove from library?</h1><p id="remove-name"></p><p>Your original file will stay on this device.</p>
+  <form method="dialog"><button autofocus>Cancel</button><button class="danger" value="remove">Remove</button></form>
+</dialog>
+<dialog id="convert-dialog" aria-labelledby="convert-title">
+  <div class="convert-head">
+    <div class="convert-heading">
+      <h1 id="convert-title">Convert &amp; export</h1>
+      <span id="convert-orig-fmt" class="fmt-pill"></span>
+    </div>
+    <button id="convert-close" type="button" title="Close (Esc)" aria-label="Close" data-icon="close"></button>
+  </div>
+  <div id="convert-body">
+    <div class="convert-original">
+      <div class="convert-info">
+        <div class="convert-fmt-line"><strong id="convert-orig-label">Original</strong></div>
+        <span class="convert-fmt-desc">Uploaded source file</span>
+      </div>
+      <button id="convert-open-folder" type="button" class="btn-outline" title="Open book folder in Explorer">Open folder</button>
+      <a id="convert-orig-dl" class="btn-outline" download data-icon="download">Download original</a>
+    </div>
+    <div class="convert-section-label">Popular formats</div>
+    <div id="convert-list"></div>
+  </div>
+</dialog>
+<script src="/app.js"></script>
+</body>
+</html>
