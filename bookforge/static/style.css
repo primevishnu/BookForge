@@ -164,9 +164,11 @@ button.cover:hover { border-color:var(--edge) }
 #results,#toc { overflow-wrap:anywhere; margin-top:10px; color:var(--muted) }
 #results button,#toc button { display:block; text-align:left; width:100%; color:var(--ink) }
 #results small { color:var(--accent); margin-right:6px }
-#pages { flex:1; overflow:auto; padding:16px; position:relative; outline:0; overflow-anchor:none }
-.page { position:relative; margin:0 auto 16px; background:#fff; box-shadow:0 1px 8px #0004; overflow:hidden; }
+#pages { flex:1; min-width:0; overflow:auto; padding:16px; position:relative; outline:0; overflow-anchor:none }
+#page-strip { position:relative; overflow:clip; overflow-clip-margin:8px; }
+.page { position:absolute; inset-inline:0; margin-inline:auto; background:#fff; box-shadow:0 1px 8px #0004; overflow:hidden; }
 .page img { display:block; width:100%; height:100%; user-select:none; }
+.page-retry { position:absolute; inset:0; margin:auto; width:max-content; height:max-content; background:var(--panel); }
 body[data-theme=dark] .page img { filter:invert(.9) hue-rotate(180deg); }
 body[data-theme=dark] .page { background:#1a1a1a; }
 body[data-theme=sepia] .page { background:#f3ead6; }

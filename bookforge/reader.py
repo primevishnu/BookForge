@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import pymupdf
@@ -21,6 +22,8 @@ with MUPDF_LOCK:
 LAYOUT_WIDTH = 420
 LAYOUT_HEIGHT = 595
 LAYOUT_FONTSIZE = 11
+MAX_CACHED_DOCUMENT_BYTES = 64 * 1024 * 1024
+MAX_RENDER_PIXELS = 4_000_000
 
 DIRECT_MUPDF_EXTS = {
     "pdf", "xps", "oxps", "svg", "epub", "kepub", "ibooks", "fb2",
@@ -38,6 +41,7 @@ _MUPDF_FILETYPES = {
 
 _CACHE_LOCK = threading.RLock()
 _INFO_CACHE = {}  # (path_str, mtime_ns, size) -> {"sizes": ..., "toc": ...}
+_OPEN_BOOK = None  # The active book's (file signature, MuPDF document), guarded by MUPDF_LOCK.
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DJVU_SIZE_RE = re.compile(r"width=(\d+)\s+height=(\d+)")
 _DJVU_DUMP_RE = re.compile(r"INFO\s+\[\d+\]\s+DjVu\s+(\d+)x(\d+)")
@@ -101,15 +105,51 @@ def _mupdf_filetype(path):
     return _MUPDF_FILETYPES.get(convert.extension(path.name))
 
 
-def _open_mupdf(path, filetype=None):
+def _open_mupdf(path, filetype=None, stream=None):
     ft = filetype or _mupdf_filetype(path)
-    doc = pymupdf.open(path, filetype=ft) if ft else pymupdf.open(path)
-    if doc.needs_pass:
+    if stream is not None:
+        doc = pymupdf.open(filetype=ft, stream=stream)
+    else:
+        doc = pymupdf.open(path, filetype=ft) if ft else pymupdf.open(path)
+    try:
+        if doc.needs_pass:
+            raise ConversionError("This file is password protected")
+        if doc.is_reflowable:
+            doc.layout(width=LAYOUT_WIDTH, height=LAYOUT_HEIGHT, fontsize=LAYOUT_FONTSIZE)
+        return doc
+    except BaseException:
         doc.close()
-        raise ConversionError("This file is password protected")
-    if doc.is_reflowable:
-        doc.layout(width=LAYOUT_WIDTH, height=LAYOUT_HEIGHT, fontsize=LAYOUT_FONTSIZE)
-    return doc
+        raise
+
+
+@contextmanager
+def _read_mupdf(path, *, keep_open=False):
+    global _OPEN_BOOK
+    with MUPDF_LOCK:
+        signature = _file_sig(path)
+        if _OPEN_BOOK is not None and signature == _OPEN_BOOK[0]:
+            yield _OPEN_BOOK[1]
+            return
+        if keep_open:
+            if _OPEN_BOOK is not None:
+                _OPEN_BOOK[1].close()
+                _OPEN_BOOK = None
+            if signature[2] <= MAX_CACHED_DOCUMENT_BYTES:
+                # Opening from memory lets Windows rename or delete books while the reader is open.
+                with path.open("rb") as handle:
+                    data = handle.read(MAX_CACHED_DOCUMENT_BYTES + 1)
+                if len(data) <= MAX_CACHED_DOCUMENT_BYTES:
+                    doc = _open_mupdf(path, stream=data)
+                    _OPEN_BOOK = (signature, doc)
+                    yield doc
+                    return
+        with _open_mupdf(path) as doc:
+            yield doc
+
+
+def _render_scale(page_w, page_h, width):
+    w, h = max(page_w, 1), max(page_h, 1)
+    return min(width / w, 6000 / h, math.sqrt(MAX_RENDER_PIXELS / (w * h)))
 
 
 # ---------------------------------------------------------------------------
@@ -352,11 +392,9 @@ def _djvu_render_page(path, number, width, page_w, page_h):
     ddjvu = convert.find_tool("ddjvu")
     if not ddjvu:
         raise ConversionError("DjVuLibre is not installed (run setup.py)")
-    scale_h = width * page_h / max(page_w, 1.0)
-    if scale_h > 6000:
-        width = max(1, round(width * 6000 / scale_h))
-        scale_h = 6000
-    est_h = max(1, round(scale_h))
+    scale = _render_scale(page_w, page_h, width)
+    width = max(1, int(page_w * scale))
+    est_h = max(1, int(page_h * scale))
     with tempfile.TemporaryDirectory(prefix="bf-djvu-", ignore_cleanup_errors=True) as work:
         cwd, name = _djvu_cmd_target(path)
         if cwd is None:
@@ -660,11 +698,21 @@ def book_info(book_dir, meta):
     """Return {"sizes": [[w, h], ...], "toc": [[level, title, page], ...]}."""
     kind, target = _require_reader(book_dir, meta)
     if kind == "mupdf":
-        with MUPDF_LOCK, _open_mupdf(target) as doc:
-            return {
-                "sizes": [[round(p.rect.width, 1), round(p.rect.height, 1)] for p in doc],
+        with _read_mupdf(target, keep_open=True) as doc:
+            info = _cache_get(target)
+            if info is not None:
+                return info
+            if doc.is_reflowable and len(doc):
+                rect = doc[0].rect
+                sizes = [[round(rect.width, 1), round(rect.height, 1)]] * len(doc)
+            else:
+                sizes = [[round(p.rect.width, 1), round(p.rect.height, 1)] for p in doc]
+            info = {
+                "sizes": sizes,
                 "toc": [[level, title, page] for level, title, page in doc.get_toc()],
             }
+            _cache_put(target, info)
+            return info
     if kind == "djvu":
         info = _djvu_metadata(target)
         return {"sizes": info["sizes"], "toc": info["toc"]}
@@ -680,9 +728,10 @@ def render_page(book_dir, meta, number, width):
         raise IndexError(number)
     kind, target = _require_reader(book_dir, meta)
     if kind == "mupdf":
-        with MUPDF_LOCK, _open_mupdf(target) as doc:
+        with _read_mupdf(target) as doc:
             page = doc[number]
-            zoom = min(width / max(page.rect.width, 1), 6000 / max(page.rect.height, 1))
+            rect = page.rect
+            zoom = _render_scale(rect.width, rect.height, width)
             return page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False).tobytes("png")
     if kind == "djvu":
         info = _djvu_metadata(target)
@@ -698,12 +747,8 @@ def render_page(book_dir, meta, number, width):
         img_path = (target / pages[number]["file"]) if target.is_dir() else target
         with MUPDF_LOCK, pymupdf.open(img_path) as doc:
             page = doc[0]
-            pw = max(page.rect.width, 1)
-            ph = max(page.rect.height, 1)
-            if pw > width:
-                zoom = min(width / pw, 6000 / ph)
-            else:
-                zoom = min(1.0, 6000 / ph)
+            rect = page.rect
+            zoom = min(1.0, _render_scale(rect.width, rect.height, width))
             return page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False).tobytes("png")
     raise FileNotFoundError("Unknown reader kind")
 
@@ -714,7 +759,7 @@ def page_words(book_dir, meta, number):
         raise IndexError(number)
     kind, target = _require_reader(book_dir, meta)
     if kind == "mupdf":
-        with MUPDF_LOCK, _open_mupdf(target) as doc:
+        with _read_mupdf(target) as doc:
             page = doc[number]
             lines = {}
             for x0, y0, x1, y1, word, block, line, _ in page.get_text("words"):
@@ -740,7 +785,7 @@ def search(book_dir, meta, needle, limit=300):
     kind, target = _require_reader(book_dir, meta)
     hits = []
     if kind == "mupdf":
-        with MUPDF_LOCK, _open_mupdf(target) as doc:
+        with _read_mupdf(target) as doc:
             for page in doc:
                 for rect in page.search_for(needle):
                     box = rect * page.rotation_matrix

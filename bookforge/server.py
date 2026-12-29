@@ -68,6 +68,7 @@ EXPORT_DONE = {}
 
 WORKERS = ThreadPoolExecutor(max_workers=2)
 EXPORT_WORKERS = ThreadPoolExecutor(max_workers=2)
+READER_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bookforge-reader")
 
 
 def book_lock(book_id):
@@ -636,22 +637,30 @@ def _cache_tag(meta):
             meta.get("added") or 0, meta.get("pages") or 0, meta.get("conv_updated") or 0)
 
 
-@lru_cache(maxsize=96)
+def _read_book(operation, book_id, meta, *args):
+    folder = book_path(book_id)
+    if reader.resolve_reader(folder, meta)[0] == "mupdf":
+        # Keep the cached MuPDF document on the thread that opened it.
+        return READER_WORKER.submit(operation, folder, meta, *args).result()
+    return operation(folder, meta, *args)
+
+
+@lru_cache(maxsize=12)
 def render_page(book_id, cache_tag, number, width):
     meta = read_meta(book_id)
-    return reader.render_page(book_path(book_id), meta, number, width)
+    return _read_book(reader.render_page, book_id, meta, number, width)
 
 
 def book_info(book_id, meta):
-    return reader.book_info(book_path(book_id), meta)
+    return _read_book(reader.book_info, book_id, meta)
 
 
 def page_words(book_id, meta, number):
-    return reader.page_words(book_path(book_id), meta, number)
+    return _read_book(reader.page_words, book_id, meta, number)
 
 
 def search(book_id, meta, needle, limit=300):
-    return reader.search(book_path(book_id), meta, needle, limit=limit)
+    return _read_book(reader.search, book_id, meta, needle, limit)
 
 
 def _content_disposition(filename):

@@ -58,7 +58,7 @@ const DEFAULT_EXPORT_FORMATS = [
 ];
 
 let books = [], exportFormats = DEFAULT_EXPORT_FORMATS, shown = "", timer, clockTimer, clockOffset = 0, revision = 0, offline = false;
-let book = null, convertBookId = null, zoom = 0, current = 0, scrollOffset = 0, hits = [], bookmarks = [], observer, saveTimer;
+let book = null, convertBookId = null, zoom = 0, current = 0, scrollOffset = 0, hits = [], bookmarks = [], saveTimer;
 let opening = 0, searching = 0, bookmarksReq = 0, restoring = false, pendingBookmarkPage = 0, lastPagesWidth = 0;
 let themeTouched = false, sidebarTouched = false;
 const clamp01 = v => Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0));
@@ -811,11 +811,17 @@ addEventListener("drop", e => {
   document.body.classList.remove("dragging");
   upload([...e.dataTransfer.files]);
 });
-const pages = () => $("pages").children;
+const PAGE_GAP = 16, PAGE_PADDING = 16, PAGE_OVERSCAN = 500, MAX_SCROLL_HEIGHT = 16_000_000;
+const viewport = $("pages"), pageStrip = $("page-strip"), mountedPages = new Map();
+let pageLayout = [], scrollScale = 1, scrollFrame = 0, activePageLoads = 0;
 
-function scaleFor(index) {
-  const fit = Math.min(($("pages").clientWidth - 32) / book.sizes[index][0], 2.2);
-  return fit * (zoom || 1);
+function pageAt(offset) {
+  let low = 0, high = pageLayout.length - 1;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (pageLayout[mid].top <= offset) low = mid; else high = mid - 1;
+  }
+  return low;
 }
 
 async function openBook(id) {
@@ -869,49 +875,125 @@ async function openBook(id) {
 function layout(restoreOffset = null) {
   const keep = current;
   const ratio = restoreOffset !== null ? clamp01(restoreOffset) : scrollOffset;
-  if (observer) observer.disconnect();
-  observer = new IntersectionObserver((entries, source) => source === observer && entries.forEach(e => e.isIntersecting ? load(e.target) : unload(e.target)),
-    { root: $("pages"), rootMargin: "1200px 0px" });
-  $("pages").replaceChildren(...book.sizes.map(([w, h], i) => {
-    const scale = scaleFor(i);
-    const node = el("div", { className: "page" });
-    node.style.width = w * scale + "px";
-    node.style.height = h * scale + "px";
-    node.dataset.index = i;
-    return node;
-  }));
-  const target = pages()[keep];
-  const offsetPx = target ? ratio * target.offsetHeight : 0;
-  go(keep, offsetPx, true);
+  clearPages();
+  const availableWidth = Math.max(1, viewport.clientWidth - 2 * PAGE_PADDING);
+  let top = 0, widest = availableWidth;
+  pageLayout = book.sizes.map(([w, h]) => {
+    const scale = Math.min(availableWidth / Math.max(w, 1), 2.2) * (zoom || 1);
+    const width = Math.max(1, w * scale), height = Math.max(1, h * scale);
+    const page = {top, width, height, scale};
+    top += height + PAGE_GAP;
+    widest = Math.max(widest, width);
+    return page;
+  });
+  pageStrip.style.width = `${widest}px`;
+  pageStrip.style.height = `${Math.min(top, MAX_SCROLL_HEIGHT)}px`;
+  // Keep the scrollbar usable even when the complete layout exceeds the browser's height limit.
+  const scrollRange = viewport.scrollHeight - viewport.clientHeight;
+  scrollScale = top > MAX_SCROLL_HEIGHT && scrollRange > 0
+    ? (top + 2 * PAGE_PADDING - viewport.clientHeight) / scrollRange : 1;
+  go(keep, ratio * (pageLayout[keep]?.height || 0), true);
   scrollOffset = ratio;
-  [...pages()].forEach(p => observer.observe(p));
 }
 
-async function load(node) {
-  if (node.firstChild) return;
-  const i = +node.dataset.index, id = book.id, scale = scaleFor(i);
-  const width = Math.round(book.sizes[i][0] * scale * (devicePixelRatio || 1));
-  const layer = el("div", { className: "layer" });
-  node.append(el("img", { src: `/api/books/${id}/page/${i}?w=${width}`, alt: "Page " + (i + 1) }), layer);
-  drawHits(node);
-  const lines = await api(`books/${id}/text/${i}`).catch(() => []);
-  if (!layer.isConnected) return;
+function clearPages() {
+  for (const page of mountedPages.values()) page.controller?.abort();
+  mountedPages.clear();
+  pageStrip.replaceChildren();
+}
+
+function syncPages() {
+  const top = viewport.scrollTop * scrollScale;
+  const first = pageAt(top - PAGE_OVERSCAN - PAGE_PADDING);
+  const last = pageAt(top + viewport.clientHeight + PAGE_OVERSCAN - PAGE_PADDING);
+  for (const [index, page] of mountedPages) {
+    if (index >= first && index <= last) continue;
+    page.controller?.abort();
+    page.node.remove();
+    mountedPages.delete(index);
+  }
+  let next = null;
+  for (let i = last; i >= first; i--) {
+    const {top: pageTop, width, height} = pageLayout[i];
+    let page = mountedPages.get(i);
+    if (!page) {
+      const node = el("div", {className: "page"});
+      node.dataset.index = i;
+      node.style.width = `${width}px`;
+      node.style.height = `${height}px`;
+      pageStrip.insertBefore(node, next);
+      page = {node, started: false};
+      mountedPages.set(i, page);
+    }
+    page.node.style.top = `${pageTop + (viewport.scrollTop - top)}px`;
+    next = page.node;
+  }
+  loadNearbyPages();
+}
+
+function loadNearbyPages() {
+  if (activePageLoads >= 2 || !book) return;
+  const waiting = [...mountedPages].filter(([, page]) => !page.started);
+  waiting.sort(([a], [b]) => Math.abs(a - current) - Math.abs(b - current));
+  for (const [index, page] of waiting.slice(0, 2 - activePageLoads)) {
+    page.started = true;
+    page.controller = new AbortController();
+    activePageLoads++;
+    loadPage(index, page, book.id).finally(() => {
+      page.controller = null;
+      activePageLoads--;
+      loadNearbyPages();
+    });
+  }
+}
+
+async function loadPage(index, page, id) {
+  const {node, controller: {signal}} = page;
+  const {width, scale} = pageLayout[index];
+  const pixels = Math.min(3000, Math.round(width * (devicePixelRatio || 1)));
+  let imageUrl;
+  try {
+    const response = await fetch(`/api/books/${id}/page/${index}?w=${pixels}`, {signal});
+    if (!response.ok) throw new Error("Page image unavailable");
+    const blob = await response.blob();
+    if (signal.aborted) return;
+    imageUrl = URL.createObjectURL(blob);
+    const image = el("img", {src: imageUrl, alt: `Page ${index + 1}`});
+    await image.decode();
+    if (signal.aborted) return;
+    node.append(image);
+    drawHits(node);
+  } catch {
+    if (signal.aborted) return;
+    node.replaceChildren(el("button", {
+      className: "page-retry", textContent: `Retry page ${index + 1}`, onclick: () => {
+        node.replaceChildren();
+        page.started = false;
+        loadNearbyPages();
+      }
+    }));
+    return;
+  } finally {
+    if (imageUrl) URL.revokeObjectURL(imageUrl);
+  }
+  const lines = await api(`books/${id}/text/${index}`, {signal}).catch(() => []);
+  if (signal.aborted || !lines.length) return;
+  const layer = el("div", {className: "layer"});
   const spans = lines.map(([x, y, w, h, text]) => {
-    const span = el("span", { textContent: text + " " });
+    const span = el("span", {textContent: text + " "});
     span.style.cssText = `left:${x * scale}px;top:${y * scale}px;font-size:${h * scale * 0.85}px`;
     span.dataset.width = w * scale;
     return span;
   });
   layer.append(...spans);
+  node.append(layer);
   // Stretch each line to the width of the printed one so selection lines up.
   const natural = spans.map(s => s.offsetWidth);
   spans.forEach((s, n) => { if (natural[n]) s.style.transform = `scaleX(${s.dataset.width / natural[n]})`; });
 }
 
-function unload(node) { node.replaceChildren(); }
-
 function drawHits(node) {
-  const i = +node.dataset.index, scale = scaleFor(i);
+  const i = +node.dataset.index, {scale} = pageLayout[i];
   node.querySelectorAll(".hit").forEach(h => h.remove());
   for (const hit of hits.filter(h => h.page === i)) {
     const [x, y, w, h] = hit.rect.map(v => v * scale);
@@ -922,32 +1004,28 @@ function drawHits(node) {
 }
 
 function pageScrollRatio(index) {
-  const node = pages()[index];
-  if (!node || !node.offsetHeight) return 0;
-  const raw = ($("pages").scrollTop - (node.offsetTop - 16)) / node.offsetHeight;
+  const page = pageLayout[index];
+  if (!page) return 0;
+  const raw = (viewport.scrollTop * scrollScale - page.top) / page.height;
   return Math.max(0, Math.min(1, Math.round(raw * 10000) / 10000));
 }
 
 function go(index, offset = 0, silent = false) {
-  const node = pages()[Math.max(0, Math.min(index, book.sizes.length - 1))];
-  if (!node) return;
-  $("pages").scrollTop = node.offsetTop - 16 + offset;
+  const page = pageLayout[Math.max(0, Math.min(index, pageLayout.length - 1))];
+  if (!page) return;
+  viewport.scrollTop = (page.top + offset) / scrollScale;
   track(silent);
+  if (!silent) persist();
 }
 
 function track(silent = false) {
-  if (!book || !pages().length) return;
-  const middle = $("pages").scrollTop + $("pages").clientHeight / 3;
-  let low = 0, high = pages().length - 1;
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    if (pages()[mid].offsetTop <= middle) low = mid; else high = mid - 1;
-  }
-  current = low;
-  if (document.activeElement !== $("page")) $("page").value = low + 1;
+  if (!book || !pageLayout.length) return;
+  current = pageAt(viewport.scrollTop * scrollScale + viewport.clientHeight / 3 - PAGE_PADDING);
+  if (document.activeElement !== $("page")) $("page").value = current + 1;
   updateBookmarkButton();
+  syncPages();
   if (silent === true || restoring) return;
-  scrollOffset = pageScrollRatio(low);
+  scrollOffset = pageScrollRatio(current);
   clearTimeout(saveTimer);
   saveTimer = setTimeout(persist, 500);
 }
@@ -1080,14 +1158,14 @@ function closeBook() {
   bookmarksReq++;
   persist();
   restoring = false;
-  observer?.disconnect();
-  observer = null;
+  clearPages();
+  pageLayout = [];
+  pageStrip.style.width = pageStrip.style.height = "";
   book = null;
   bookmarks = [];
   scrollOffset = 0;
   lastPagesWidth = 0;
   closeBookmarkForm();
-  $("pages").replaceChildren();
   $("title").textContent = "";
   $("reader").hidden = true;
   updateReaderConvertButton();
@@ -1134,7 +1212,13 @@ $("page").onchange = () => {
   $("page").blur();
   go(Number.isFinite(value) ? value - 1 : current);
 };
-$("pages").onscroll = () => track(false);
+viewport.onscroll = () => {
+  if (scrollFrame) return;
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0;
+    track();
+  });
+};
 $("search").onsubmit = async event => {
   event.preventDefault();
   const needle = $("query").value.trim(), request = ++searching;
@@ -1144,10 +1228,12 @@ $("search").onsubmit = async event => {
     if (request !== searching) return;
     hits = found;
     $("results").replaceChildren(...hits.map(hit => el("button", {
-      onclick: () => go(hit.page, hit.rect[1] * scaleFor(hit.page) - 100)
+      onclick: () => go(hit.page, Math.max(0, hit.rect[1] * pageLayout[hit.page].scale - 100))
     }, el("small", {}, "p." + (hit.page + 1)), hit.text)));
     if (needle && !hits.length) $("results").textContent = "No matches. Scanned pages may have no searchable text.";
-    [...pages()].filter(p => p.firstChild).forEach(drawHits);
+    for (const {node} of mountedPages.values()) {
+      if (node.querySelector("img")) drawHits(node);
+    }
   } catch (error) { if (request === searching) $("results").textContent = error.message; }
 };
 $("query").oninput = () => { if (!$("query").value) $("search").requestSubmit(); };

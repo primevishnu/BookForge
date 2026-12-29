@@ -1,16 +1,18 @@
 import http.client
 import json
 import os
+import struct
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.parse import quote
 
 import pymupdf
 
-from bookforge import db, server
+from bookforge import db, reader, server
 from bookforge.__main__ import already_running
 
 
@@ -145,6 +147,32 @@ class ServerTests(unittest.TestCase):
         function, *args = new_job
         function(*args)
         self.assertEqual(server.read_meta(book_id)["status"], "ready")
+
+    def test_distant_pages_reuse_open_book_and_limit_raster_size(self):
+        with server.MUPDF_LOCK, pymupdf.open() as doc:
+            for _ in range(3201):
+                doc.new_page()
+            doc[1799].insert_text((72, 72), "Distant page test")
+            pdf = doc.tobytes()
+        status, added = self.upload(pdf)
+        self.assertEqual(status, 200)
+        book_id = added["id"]
+        path = f"/api/books/{book_id}"
+        self.wait_for(book_id, "ready")
+        with mock.patch.object(reader, "_open_mupdf", wraps=reader._open_mupdf) as open_document:
+            status, details = self.request("GET", path)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(details["sizes"]), 3201)
+            status, png = self.request("GET", path + "/page/1799?w=3000")
+            self.assertEqual(status, 200)
+            width, height = struct.unpack_from(">II", png, 16)
+            self.assertLessEqual(width * height, reader.MAX_RENDER_PIXELS * 1.002)
+            self.assertEqual(self.request("GET", path + "/text/1799")[1][0][-1], "Distant page test")
+            self.assertEqual(self.request("GET", path + "/page/3200")[0], 200)
+            open_document.assert_called_once()
+        folder = server.book_path(book_id)
+        self.assertEqual(self.request("DELETE", path, headers=self.mutation)[0], 200)
+        self.assertFalse(folder.exists())
 
     def test_scroll_zoom_bookmarks_and_settings(self):
         status, added = self.upload(self.pdf())

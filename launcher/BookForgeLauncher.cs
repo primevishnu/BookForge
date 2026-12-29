@@ -8,8 +8,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("BookForge")]
 [assembly: AssemblyProduct("BookForge")]
 [assembly: AssemblyDescription("Local e-book reader and converter")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
 
 internal static class BookForgeLauncher
 {
