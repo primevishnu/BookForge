@@ -66,9 +66,15 @@ EXPORT_ACTIVE = {}
 EXPORT_CANCEL = {}
 EXPORT_DONE = {}
 
-WORKERS = ThreadPoolExecutor(max_workers=2)
-EXPORT_WORKERS = ThreadPoolExecutor(max_workers=2)
-READER_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bookforge-reader")
+STOPPING = threading.Event()
+
+
+def _new_workers():
+    return (ThreadPoolExecutor(max_workers=2), ThreadPoolExecutor(max_workers=2),
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="bookforge-reader"))
+
+
+WORKERS, EXPORT_WORKERS, READER_WORKER = _new_workers()
 
 
 def book_lock(book_id):
@@ -95,12 +101,12 @@ def book_path(book_id, filename=None):
     lib_root = LIBRARY.resolve()
     folder = _book_folder_name(book_id)
     base = lib_root / folder
-    if base.resolve().parent != lib_root:
+    if base.resolve().parent != lib_root or base.resolve() != base:
         raise FileNotFoundError(book_id)
     if filename is None:
         return base
     rel = Path(filename)
-    if rel.is_absolute() or ".." in rel.parts or any(":" in p for p in rel.parts):
+    if rel.anchor or not rel.parts or any(not _is_safe_segment(p) for p in rel.parts):
         raise FileNotFoundError(book_id)
     path = base / rel
     try:
@@ -113,7 +119,7 @@ def book_path(book_id, filename=None):
 def export_dir(book_id):
     base = book_path(book_id)
     path = base / CONVERTED_DIR
-    if path.resolve().parent != base.resolve():
+    if path.resolve().parent != base.resolve() or path.resolve() != path:
         raise FileNotFoundError(book_id)
     return path
 
@@ -123,7 +129,7 @@ def _legacy_export_path(book_id, fmt):
     if not info:
         raise ValueError(f"Unsupported export format: {fmt}")
     ext = info["ext"].lstrip(".")
-    base = book_path(book_id) / "exports"
+    base = book_path(book_id, "exports")
     path = base / f"{fmt}.{ext}"
     if path.resolve().parent != base.resolve():
         raise FileNotFoundError(fmt)
@@ -321,12 +327,22 @@ def cancel_all(timeout=2.0):
 
 
 def shutdown_workers(timeout=2.0):
-    cancel_all(timeout=timeout)
+    STOPPING.set()
+    with META_LOCK:
+        events = [*PREPARE_DONE.values(), *EXPORT_DONE.values()]
+        cancel_all(timeout=0)
+    for pool in (WORKERS, EXPORT_WORKERS, READER_WORKER):
+        pool.shutdown(wait=False, cancel_futures=True)
+    reader.shutdown()
+    convert.shutdown()
+    _wait_events(events, timeout=timeout)
 
 
 def queue_conversion(book_id):
     # Caller holds the book lock. A worker may start after this ID has been deleted and re-added.
     with META_LOCK:
+        if STOPPING.is_set():
+            return
         if book_id not in PENDING:
             old_cancel = PREPARE_CANCEL.pop(book_id, None)
             if old_cancel is not None:
@@ -347,11 +363,7 @@ def process(book_id, ticket):
             if PENDING.get(book_id) is not ticket:
                 return
             del PENDING[book_id]
-            try:
-                book_dir = book_path(book_id)
-            except FileNotFoundError:
-                return
-            if not book_dir.is_dir():
+            if db.get_book(book_id) is None:
                 return
             cancel_event = threading.Event()
             done_event = threading.Event()
@@ -360,17 +372,18 @@ def process(book_id, ticket):
             PREPARE_DONE[book_id] = done_event
         try:
             meta = read_meta(book_id)
+            book_dir = book_path(book_id)
             source = meta.get("source") or ""
-            if not _is_safe_filename(source):
-                raise ConversionError("Invalid stored source filename")
+            if not _is_safe_filename(source) or not book_path(book_id, source).is_file():
+                raise ConversionError("Original file is missing. Add the same file again to restore this book.")
             started = time.time()
-            write_meta(book_id, status="converting", error=None, conv_percent=0,
+            write_meta(book_id, status="converting", error=None, warning=None, conv_percent=0,
                        conv_stage="Starting", conv_started=started, conv_updated=started,
                        conv_done=None, conv_total=None, conv_bytes=None)
         except Exception as error:
             with META_LOCK:
                 active = PREPARE_ACTIVE.get(book_id) is ticket and not cancel_event.is_set()
-                if active and book_dir.is_dir():
+                if active and db.get_book(book_id) is not None:
                     write_meta(book_id, status="failed", error=str(error), conv_updated=time.time())
                 if PREPARE_ACTIVE.get(book_id) is ticket:
                     PREPARE_ACTIVE.pop(book_id, None)
@@ -401,13 +414,15 @@ def process(book_id, ticket):
         with book_lock(book_id):
             with META_LOCK:
                 if (cancel_event.is_set() or PREPARE_ACTIVE.get(book_id) is not ticket
-                        or not book_dir.is_dir() or db.get_book(book_id) is None):
+                        or db.get_book(book_id) is None):
                     return
+                if not (book_dir / source).is_file():
+                    raise ConversionError("Original file is missing. Add the same file again.")
                 pages = int(result["pages"])
                 reader_kind = result["reader_kind"]
                 reader_file = result["reader_file"]
                 render_page.cache_clear()
-                db.update_book(book_id, status="ready", error=None, pages=pages,
+                db.update_book(book_id, status="ready", error=None, pages=pages, warning=result.get("warning"),
                                reader_kind=reader_kind, reader_file=reader_file,
                                conv_percent=100, conv_stage=None, conv_done=pages,
                                conv_total=pages, conv_updated=time.time())
@@ -417,7 +432,7 @@ def process(book_id, ticket):
                 cancelled = (cancel_event.is_set()
                              or (isinstance(error, ConversionError) and str(error).strip().lower() == "cancelled"))
                 if (not cancelled and PREPARE_ACTIVE.get(book_id) is ticket
-                        and book_dir.is_dir() and db.get_book(book_id) is not None):
+                        and db.get_book(book_id) is not None):
                     db.update_book(book_id, status="failed", error=str(error), conv_updated=time.time())
     finally:
         with META_LOCK:
@@ -425,6 +440,12 @@ def process(book_id, ticket):
                 PREPARE_ACTIVE.pop(book_id, None)
                 PREPARE_CANCEL.pop(book_id, None)
                 PREPARE_DONE.pop(book_id, None)
+            # Cancelled by a removal that then failed: do not leave the book "converting" for ever.
+            if (cancel_event.is_set() and not STOPPING.is_set() and book_id not in PENDING
+                    and book_id not in PREPARE_ACTIVE):
+                book = db.get_book(book_id)
+                if book and book["status"] == "converting":
+                    db.update_book(book_id, status="failed", error="Cancelled", conv_updated=time.time())
         done_event.set()
 
 
@@ -457,17 +478,19 @@ def queue_export(book_id, fmt, force=False, resume=False):
         "bytes": None,
         "size": None,
         "error": None,
-        "filename": _export_filename(meta.get("name"), fmt),
+        "filename": (existing or {}).get("filename") or _export_filename(meta.get("name"), fmt),
     }
     write_export_meta(book_id, fmt, **entry)
     with META_LOCK:
+        if STOPPING.is_set():
+            return entry
         old_cancel = EXPORT_CANCEL.pop(key, None)
         if old_cancel is not None:
             old_cancel.set()
         EXPORT_ACTIVE.pop(key, None)
         ticket = object()
         EXPORT_PENDING[key] = ticket
-        EXPORT_WORKERS.submit(process_export, book_id, fmt, ticket)
+        EXPORT_WORKERS.submit(process_export, book_id, fmt, ticket, force)
     return entry
 
 
@@ -495,12 +518,12 @@ def _cleanup_file(path):
         pass
 
 
-def process_export(book_id, fmt, ticket):
+def process_export(book_id, fmt, ticket, force=False):
     key = (book_id, fmt)
     book_dir = None
     src = None
     out = None
-    part = None
+    staged = None
     cancel_event = None
     done_event = None
     with book_lock(book_id):
@@ -508,11 +531,7 @@ def process_export(book_id, fmt, ticket):
             if EXPORT_PENDING.get(key) is not ticket:
                 return
             del EXPORT_PENDING[key]
-            try:
-                book_dir = book_path(book_id)
-            except FileNotFoundError:
-                return
-            if not book_dir.is_dir():
+            if db.get_book(book_id) is None:
                 return
             cancel_event = threading.Event()
             done_event = threading.Event()
@@ -521,20 +540,30 @@ def process_export(book_id, fmt, ticket):
             EXPORT_DONE[key] = done_event
         try:
             meta = read_meta(book_id)
+            book_dir = book_path(book_id)
+            if not book_dir.is_dir():
+                raise ConversionError("Book folder is missing. Add the same file again to restore this book.")
             src = _export_source(book_id, meta)
             out_dir = export_dir(book_id)
             out_dir.mkdir(parents=True, exist_ok=True)
             out = export_path(book_id, fmt)
-            part = out.with_name(out.name + ".part")
+            staged = out.with_name(f".export-{uuid.uuid4().hex}{out.suffix}")
+            hint = None
+            if meta.get("reader_file"):
+                candidate = book_path(book_id, meta["reader_file"])
+                rebuild_pdf = (force and fmt == "pdf" and candidate.suffix.lower() == ".pdf"
+                               and convert.extension(src.name) in convert.CALIBRE_EXTS - {"azw4"} | {"zip"})
+                if not rebuild_pdf and candidate != src and candidate.exists():
+                    hint = candidate
             started = time.time()
             write_export_meta(book_id, fmt, format=fmt, status="converting",
                               percent=0, stage="Starting", started=started, updated=started,
                               done=None, total=None, bytes=None, size=None, error=None,
-                              filename=_export_filename(meta.get("name"), fmt))
+                              filename=out.name)
         except Exception as error:
             with META_LOCK:
                 if (not cancel_event.is_set() and EXPORT_ACTIVE.get(key) is ticket
-                        and book_dir.is_dir() and db.get_book(book_id) is not None):
+                        and db.get_book(book_id) is not None):
                     write_export_meta(book_id, fmt, status="failed", error=str(error), updated=time.time())
                 if EXPORT_ACTIVE.get(key) is ticket:
                     EXPORT_ACTIVE.pop(key, None)
@@ -561,37 +590,34 @@ def process_export(book_id, fmt, ticket):
             write_export_meta(book_id, fmt, **changes)
 
     try:
-        convert.export_to(src, out, fmt, on_progress=on_progress, cancel_event=cancel_event)
-        with book_lock(book_id):
-            with META_LOCK:
-                if (cancel_event.is_set() or EXPORT_ACTIVE.get(key) is not ticket
-                        or not book_dir.is_dir() or db.get_book(book_id) is None):
-                    if key not in EXPORT_PENDING and EXPORT_ACTIVE.get(key) in (None, ticket):
-                        if part is not None:
-                            _cleanup_file(part)
-                        if cancel_event.is_set() and out is not None:
-                            _cleanup_file(out)
-                    return
-                if not out.is_file():
-                    raise ConversionError("Export produced no file")
-                size = out.stat().st_size
-                write_export_meta(book_id, fmt, status="ready", percent=100, stage=None,
-                                  size=size, bytes=size, error=None, updated=time.time())
+        convert.export_to(src, staged, fmt, on_progress=on_progress, cancel_event=cancel_event,
+                          reader_hint=hint)
+        with book_lock(book_id), META_LOCK:
+            if cancel_event.is_set() or EXPORT_ACTIVE.get(key) is not ticket:
+                return
+            if not staged.is_file():
+                raise ConversionError("Export produced no file")
+            size = staged.stat().st_size
+            os.replace(staged, out)
+            write_export_meta(book_id, fmt, status="ready", percent=100, stage=None,
+                              size=size, bytes=size, error=None, updated=time.time())
     except Exception as error:
-        with book_lock(book_id):
-            with META_LOCK:
-                cancelled = (cancel_event.is_set()
-                             or (isinstance(error, ConversionError) and str(error).strip().lower() == "cancelled"))
-                if key not in EXPORT_PENDING and EXPORT_ACTIVE.get(key) in (None, ticket):
-                    if part is not None:
-                        _cleanup_file(part)
-                    if cancelled and out is not None:
-                        _cleanup_file(out)
-                if (not cancelled and EXPORT_ACTIVE.get(key) is ticket
-                        and book_dir.is_dir() and db.get_book(book_id) is not None):
-                    write_export_meta(book_id, fmt, status="failed", error=str(error), updated=time.time())
+        with book_lock(book_id), META_LOCK:
+            if not cancel_event.is_set() and EXPORT_ACTIVE.get(key) is ticket:
+                write_export_meta(book_id, fmt, status="failed", error=str(error), updated=time.time())
     finally:
-        with META_LOCK:
+        _cleanup_file(staged)
+        _cleanup_file(staged.with_name(staged.name + ".part"))
+        with book_lock(book_id), META_LOCK:
+            # Shutdown clears the ticket. Explicit deletion also removes the row.
+            if (cancel_event.is_set() and not STOPPING.is_set() and key not in EXPORT_PENDING
+                    and EXPORT_ACTIVE.get(key) in (None, ticket)):
+                book = db.get_book(book_id)
+                if book and fmt in book["exports"]:
+                    if out.is_file():
+                        _restore_export(book_id, fmt, out)
+                    else:
+                        db.delete_export(book_id, fmt)
             if EXPORT_ACTIVE.get(key) is ticket:
                 EXPORT_ACTIVE.pop(key, None)
                 EXPORT_CANCEL.pop(key, None)
@@ -599,29 +625,46 @@ def process_export(book_id, fmt, ticket):
         done_event.set()
 
 
+def _reader_exists(book_id, meta):
+    relative = meta.get("reader_file") or "book.pdf"
+    try:
+        path = book_path(book_id, relative)
+    except (FileNotFoundError, ValueError):
+        return False
+    return path.is_file() or (meta.get("reader_kind") == "images" and (path / "manifest.json").is_file())
+
+
 def add_book(temp_path, filename, digest):
     book_id = digest[:20]
     _ensure_db()
     with book_lock(book_id):
         with META_LOCK:
+            if STOPPING.is_set():
+                raise ConversionError("BookForge is shutting down.")
             existing = db.get_book(book_id)
-        if existing is not None and existing.get("status") != "failed":
-            return book_id
-        ext = convert.extension(filename)
-        stem = db.clean_stem(filename, ext=ext)
-        old_folder = existing.get("folder") if existing else None
-        folder_name = db.unique_folder(LIBRARY, stem, current_folder=old_folder, exclude_id=book_id)
-        folder = LIBRARY.resolve() / folder_name
-        folder.mkdir(parents=True, exist_ok=True)
-        source = f"{stem}.{ext}"
-        os.replace(temp_path, folder / source)
-        now = time.time()
-        with META_LOCK:
-            db.upsert_book(book_id, name=filename, folder=folder_name, source=source, format=ext,
-                           status="queued", added=now, progress=0, pages=0, error=None,
+            ext = convert.extension(filename)
+            stem = db.clean_stem(filename, ext=ext)
+            if existing:
+                folder = book_path(book_id)
+                source = existing["source"]
+                if not _is_safe_filename(source):
+                    source = f"{stem}.{ext}"
+                if (existing["status"] != "failed" and book_path(book_id, source).is_file()
+                        and (existing["status"] != "ready" or _reader_exists(book_id, existing))):
+                    return book_id
+                # Preserve the original title, folder, annotations and reading position.
+                folder.mkdir(exist_ok=True)
+                filename = existing["name"]
+            else:
+                folder = LIBRARY.resolve() / db.unique_folder(LIBRARY, stem)
+                folder.mkdir()
+                source = f"{stem}.{ext}"
+            os.replace(temp_path, folder / source)
+            db.upsert_book(book_id, name=filename, folder=folder.name, source=source, format=ext,
+                           status="queued", pages=0, error=None, warning=None,
                            reader_kind=None, reader_file=None,
                            conv_percent=0, conv_stage="Queued", conv_started=None,
-                           conv_updated=now, conv_done=None, conv_total=None, conv_bytes=None)
+                           conv_updated=time.time(), conv_done=None, conv_total=None, conv_bytes=None)
         queue_conversion(book_id)
     return book_id
 
@@ -637,8 +680,13 @@ def _cache_tag(meta):
             meta.get("added") or 0, meta.get("pages") or 0, meta.get("conv_updated") or 0)
 
 
+def _reader_folder(book_id, meta):
+    book_path(book_id, meta.get("reader_file") or "book.pdf")
+    return book_path(book_id)
+
+
 def _read_book(operation, book_id, meta, *args):
-    folder = book_path(book_id)
+    folder = _reader_folder(book_id, meta)
     if reader.resolve_reader(folder, meta)[0] == "mupdf":
         # Keep the cached MuPDF document on the thread that opened it.
         return READER_WORKER.submit(operation, folder, meta, *args).result()
@@ -660,7 +708,7 @@ def page_words(book_id, meta, number):
 
 
 def search(book_id, meta, needle, limit=300):
-    return _read_book(reader.search, book_id, meta, needle, limit)
+    return reader.search(_reader_folder(book_id, meta), meta, needle, limit)
 
 
 def _content_disposition(filename):
@@ -683,6 +731,62 @@ def _resolve_pdf_download(book_id, meta):
     raise FileNotFoundError(book_id)
 
 
+def _link_or_copy(src, dst):
+    """Publish only a complete copy. Never modify an existing hard link in place."""
+    if dst.is_file() and dst.samefile(src):
+        return
+    temp = dst.with_name(f".reader-{uuid.uuid4().hex}")
+    try:
+        try:
+            os.link(src, temp)
+        except OSError:
+            shutil.copyfile(src, temp)
+        os.replace(temp, dst)
+    finally:
+        _cleanup_file(temp)
+
+
+def _migrate_pdf(book_id, meta, stem):
+    source = meta["source"]
+    legacy = book_path(book_id, "book.pdf")
+    converted = export_path(book_id, "pdf", f"{stem}.pdf")
+    rel = meta.get("reader_file") or ""
+    if source.casefold() == "book.pdf":
+        original = book_path(book_id, source)
+        if not original.exists() and converted.is_file():
+            # Older versions mistook the original for a conversion. Keep both
+            # names valid until the reader and export records have been repaired.
+            _link_or_copy(converted, original)
+            db.update_book(book_id, reader_file=source, reader_kind="mupdf")
+            db.delete_export(book_id, "pdf")
+            _cleanup_file(converted)
+        elif original.is_file() and (not rel or rel.casefold() != source.casefold()):
+            db.update_book(book_id, reader_file=source, reader_kind="mupdf")
+        return
+
+    if rel and Path(rel).suffix.lower() == ".pdf" and Path(rel).parent != Path("."):
+        current = book_path(book_id, rel)
+    elif not rel or rel.casefold() == "book.pdf":
+        current = legacy if legacy.is_file() else converted
+    else:
+        current = None
+    if current and current.is_file():
+        if source.casefold() == "reader.pdf":
+            reader_name = source
+        else:
+            reader_name = "reader.pdf"
+            _link_or_copy(current, book_path(book_id, reader_name))
+        db.update_book(book_id, reader_kind="mupdf", reader_file=reader_name)
+    if legacy.is_file() and not converted.exists():
+        converted.parent.mkdir(exist_ok=True)
+        _link_or_copy(legacy, converted)
+        size = converted.stat().st_size
+        db.upsert_export(book_id, "pdf", status="ready", percent=100, stage=None,
+                         size=size, bytes=size, error=None, filename=converted.name,
+                         updated=time.time())
+        _cleanup_file(legacy)
+
+
 def migrate_readable_library():
     """Rename hash folders, source.<ext>, and exports/<fmt>.<ext> to clean book titles."""
     _ensure_db()
@@ -694,10 +798,27 @@ def migrate_readable_library():
             if meta is None:
                 continue
             ext = meta.get("format") or convert.extension(meta.get("name") or "")
+            if ext and not re.fullmatch("[a-zA-Z0-9]+", ext):
+                ext = ""
             stem = db.clean_stem(meta.get("name") or book_id, ext=ext)
+            if meta["reader_kind"] == "pdf":
+                rel = meta["reader_file"]
+                if not rel and meta["source"].lower().endswith(".pdf"):
+                    rel = meta["source"]
+                meta = db.update_book(book_id, reader_kind="mupdf", reader_file=rel)
             old_folder = meta.get("folder") or book_id
-            old_dir = lib_root / old_folder
-            if not old_dir.is_dir() and (lib_root / book_id).is_dir():
+            try:
+                old_dir = book_path(book_id)
+                for field in ("source", "reader_file"):
+                    if meta[field]:
+                        book_path(book_id, meta[field])
+                export_dir(book_id)
+                book_path(book_id, "exports")
+            except (FileNotFoundError, ValueError):
+                db.update_book(book_id, status="failed", error="Invalid stored book path.")
+                continue
+            if (not old_dir.is_dir() and (lib_root / book_id).is_dir()
+                    and (lib_root / book_id).resolve() == lib_root / book_id):
                 old_folder = book_id
                 old_dir = lib_root / book_id
             if not old_dir.is_dir():
@@ -733,9 +854,23 @@ def migrate_readable_library():
                     except OSError:
                         pass
 
+            if updates:
+                try:
+                    meta = db.update_book(book_id, **updates)
+                except Exception:
+                    if "source" in updates:
+                        os.rename(src_new, src_old)
+                    if new_folder != old_folder:
+                        os.rename(target_dir, old_dir)
+                    raise
+            try:
+                _migrate_pdf(book_id, meta, stem)
+            except OSError:
+                pass  # locked or no disk space: the old files still work, so try again next time
+
             # Move exports/<fmt>.<ext> -> Converted/<stem>.<ext>
-            conv_dir = target_dir / CONVERTED_DIR
-            old_exports_dir = target_dir / "exports"
+            conv_dir = export_dir(book_id)
+            old_exports_dir = book_path(book_id, "exports")
             exports = meta.get("exports") if isinstance(meta.get("exports"), dict) else {}
             for fmt, entry in list(exports.items()):
                 if fmt not in convert.EXPORT_FORMATS or not isinstance(entry, dict):
@@ -762,31 +897,58 @@ def migrate_readable_library():
                 except OSError:
                     pass
 
-            # Move legacy book.pdf -> Converted/<stem>.pdf and register as ready PDF export
-            legacy_pdf = target_dir / "book.pdf"
-            if legacy_pdf.is_file():
-                desired_pdf = f"{stem}.pdf"
-                new_pdf = conv_dir / desired_pdf
-                if not new_pdf.exists():
-                    try:
-                        conv_dir.mkdir(parents=True, exist_ok=True)
-                        shutil.move(str(legacy_pdf), str(new_pdf))
-                        rel_pdf = f"{CONVERTED_DIR}/{desired_pdf}"
-                        if not meta.get("reader_file") or meta.get("reader_file") == "book.pdf":
-                            updates["reader_kind"] = "mupdf"
-                            updates["reader_file"] = rel_pdf
-                        if "pdf" not in exports or exports["pdf"].get("status") != "ready":
-                            size = new_pdf.stat().st_size
-                            db.upsert_export(
-                                book_id, "pdf", status="ready", percent=100, stage=None,
-                                size=size, bytes=size, error=None, filename=desired_pdf,
-                                updated=time.time(),
-                            )
-                    except OSError:
-                        pass
 
-            if updates:
-                db.update_book(book_id, **updates)
+def _restore_export(book_id, fmt, out):
+    size = out.stat().st_size
+    return write_export_meta(book_id, fmt, status="ready", percent=100, stage=None,
+                             size=size, bytes=size, error=None, updated=time.time())
+
+
+def _release_reader(book_id):
+    """Close the open document, on the thread that owns it, so Windows lets its files change."""
+    if READER_WORKER.submit(reader.release, book_path(book_id)).result(timeout=10) is False:
+        raise OSError("Book is still being searched.")
+
+
+def _remove_book_files(book_id, meta):
+    folder = book_path(book_id)
+    if not folder.is_dir():
+        return
+    _release_reader(book_id)
+    managed = {"reader.pdf", "reader.epub", "book.pdf", "meta.json", reader.COVER_NAME}
+    for key in ("reader_file", "source"):
+        if meta[key] and _is_safe_segment(meta[key]):
+            managed.add(meta[key])
+    for fmt, entry in meta["exports"].items():
+        if fmt in convert.EXPORT_FORMATS:
+            _find_existing_export_file(book_id, fmt, entry).unlink(missing_ok=True)
+    for name in (CONVERTED_DIR, "exports", "reader_pages", "reader_pages.tmp"):
+        directory = book_path(book_id, name)
+        if not directory.is_dir():
+            continue
+        for child in directory.iterdir():
+            if (child.is_file() and (child.suffix in (".part", ".tmp")
+                    or re.fullmatch(r"\.export-[0-9a-f]{32}\.\w+", child.name)
+                    or name.startswith("reader_pages") and (
+                        child.name == "manifest.json" or child.stem.isdigit()
+                        and convert.extension(child.name) in convert.IMAGE_EXTS | {"img"}))):
+                child.unlink()
+        if not any(directory.iterdir()):
+            directory.rmdir()
+    for leftover in folder.glob("bookforge-*.part"):  # an unpacked comic from a killed job
+        if leftover.is_dir() and leftover.resolve() == leftover:
+            shutil.rmtree(leftover)
+    # Delete the original last, so a locked output leaves it available for retry.
+    source = book_path(book_id, meta["source"]) if _is_safe_filename(meta["source"]) else None
+    for child in folder.iterdir():
+        if child != source and child.is_file() and (
+                child.name in managed or child.suffix in (".part", ".tmp")
+                or child.stem == "reader_source" and convert.extension(child.name) in convert.ALL_EXTS):
+            child.unlink()
+    if source:
+        source.unlink(missing_ok=True)
+    if not any(folder.iterdir()):
+        folder.rmdir()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -820,6 +982,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         if self.close_connection:
             self.send_header("Connection", "close")
+        self.response_started = True
         self.end_headers()
 
     def trusted(self):
@@ -849,7 +1012,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(400, {"error": "invalid request body length"})
             return False
         self.body_length = int(lengths[0]) if lengths else 0
-        max_body = MAX_SETTINGS_BODY if urlsplit(self.path).path == "/api/settings" else MAX_UPLOAD
+        max_body = MAX_SETTINGS_BODY if self.path.partition("?")[0] == "/api/settings" else MAX_UPLOAD
         if self.body_length and (self.command != "PUT" or self.body_length > max_body):
             self.close_connection = True
             self.send(400, {"error": "unexpected or oversized request body"})
@@ -860,23 +1023,31 @@ class Handler(BaseHTTPRequestHandler):
         return self.validate_request() and super().handle_expect_100()
 
     def handle_one(self):
-        if not self.validate_request():
-            return
+        self.response_started = False
         try:
+            if STOPPING.is_set():
+                self.close_connection = True
+                return self.send(503, {"error": "BookForge is shutting down."})
+            if not self.validate_request():
+                return
             url = urlsplit(self.path)
             if not self.path.startswith("/") or url.netloc:
                 raise ValueError("invalid request path")
             query = {k: v[0] for k, v in parse_qs(url.query, keep_blank_values=True, max_num_fields=64).items()}
             parts = [p for p in url.path.split("/") if p]
             self.route(parts, query)
-        except (FileNotFoundError, IndexError, pymupdf.FileNotFoundError):
+        except Exception as error:
             self.close_connection = True
-            self.send(404, {"error": "not found"})
-        except (ValueError, ConversionError) as error:
-            self.close_connection = True
-            self.send(400, {"error": str(error)})
-        except TimeoutError:
-            self.close_connection = True
+            if self.response_started:
+                return
+            message = str(error).strip() or "BookForge could not complete this request."
+            if isinstance(error, (FileNotFoundError, IndexError, pymupdf.FileNotFoundError)):
+                status, message = 404, "not found"
+            elif isinstance(error, (ValueError, ConversionError, OverflowError, pymupdf.FileDataError)):
+                status = 400
+            else:
+                status = 500
+            self.send(status, {"error": message})
 
     do_GET = do_POST = do_PUT = do_DELETE = handle_one
 
@@ -907,7 +1078,8 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and parts == ["api", "books"]:
             return self.send(200, {
                 "books": list_books(),
-                "formats": sorted(convert.ALL_EXTS),
+                "formats": sorted(convert.UPLOAD_EXTS),
+                "unsupported": {**convert.UNSUPPORTED, "opf": convert.OPF_UPLOAD_REASON},
                 "exportFormats": [{"id": k, **v} for k, v in convert.EXPORT_FORMATS.items()],
                 "now": time.time(),
             })
@@ -977,12 +1149,21 @@ class Handler(BaseHTTPRequestHandler):
                 bookmark = db.add_bookmark(book_id, page, label=label)
             return self.send(200, bookmark)
 
+        if method == "POST" and rest == ["cancel"]:
+            with book_lock(book_id):
+                if read_meta(book_id)["status"] not in ("queued", "converting"):
+                    raise ValueError("No preparation is running.")
+                _cancel_prepare(book_id)
+                db.update_book(book_id, status="failed", error="Cancelled", conv_updated=time.time())
+            return self.send(200, {"ok": True})
+
         if method == "POST" and rest == ["retry"]:
             with book_lock(book_id):
                 read_meta(book_id)
+                _release_reader(book_id)
                 now = time.time()
                 render_page.cache_clear()
-                write_meta(book_id, status="queued", error=None, conv_percent=0, conv_stage="Queued",
+                write_meta(book_id, status="queued", error=None, warning=None, conv_percent=0, conv_stage="Queued",
                            conv_started=None, conv_updated=now, conv_done=None, conv_total=None, conv_bytes=None)
                 queue_conversion(book_id)
             return self.send(200, {"ok": True})
@@ -1103,63 +1284,66 @@ class Handler(BaseHTTPRequestHandler):
 
     def delete_book(self, book_id):
         with book_lock(book_id):
-            book_dir = book_path(book_id)
-            _ensure_db()
-            with META_LOCK:
-                exists_in_db = db.get_book(book_id) is not None
-                if not exists_in_db and not book_dir.is_dir():
-                    raise FileNotFoundError(book_id)
-                done_events = [_cancel_prepare(book_id)]
-                done_events.extend(_cancel_book_exports(book_id))
-                if exists_in_db:
-                    db.delete_book(book_id)
-                render_page.cache_clear()
-        _wait_events(done_events, timeout=1.5)
+            meta = read_meta(book_id)
+            events = [_cancel_prepare(book_id), *_cancel_book_exports(book_id)]
+        _wait_events(events, timeout=5)
         with book_lock(book_id):
             with META_LOCK:
-                if book_dir.is_dir() and db.get_book(book_id) is None:
-                    shutil.rmtree(book_dir, ignore_errors=True)
-        render_page.cache_clear()
+                if (read_meta(book_id)["added"] != meta["added"]
+                        or book_id in PENDING or book_id in PREPARE_ACTIVE
+                        or any(key[0] == book_id for key in (*EXPORT_PENDING, *EXPORT_ACTIVE))):
+                    raise ValueError("This book has changed. Try removing it again.")
+            if any(event and not event.is_set() for event in events):
+                raise OSError("Book is still in use. Try removing it again.")
+            try:
+                _remove_book_files(book_id, meta)
+            except OSError as error:
+                raise OSError(f"Could not remove book files. Close any open files and retry. {error}") from error
+            db.delete_book(book_id)
+            render_page.cache_clear()
         return self.send(200, {"ok": True})
 
     def delete_export(self, book_id, fmt):
         if fmt not in convert.EXPORT_FORMATS:
             return self.send(404, {"error": "not found"})
+        restored = None
         with book_lock(book_id):
-            read_meta(book_id)
-            out = export_path(book_id, fmt)
-            part = out.with_name(out.name + ".part")
-            done_event = _cancel_export(book_id, fmt)
-            delete_export_meta(book_id, fmt)
-            _cleanup_file(part)
-            _cleanup_file(out)
-        if done_event is not None:
-            done_event.wait(timeout=1.5)
-            key = (book_id, fmt)
-            with book_lock(book_id):
-                with META_LOCK:
-                    if key in EXPORT_PENDING or key in EXPORT_ACTIVE:
-                        return self.send(200, {"ok": True})
-                    try:
-                        exports = read_meta(book_id).get("exports")
-                    except FileNotFoundError:
-                        exports = None
-                    if not isinstance(exports, dict) or fmt not in exports:
-                        _cleanup_file(part)
-                        _cleanup_file(out)
-        return self.send(200, {"ok": True})
+            entry = read_meta(book_id)["exports"].get(fmt)
+            _cancel_export(book_id, fmt)
+            if entry:
+                out = _find_existing_export_file(book_id, fmt, entry)
+                if entry["status"] != "ready" and out.is_file():
+                    restored = _restore_export(book_id, fmt, out)
+                else:
+                    out.unlink(missing_ok=True)
+                    delete_export_meta(book_id, fmt)
+        return self.send(200, {"ok": True, "export": restored})
+
+    def reject_upload(self, status, reason):
+        # Some clients finish sending before reading the response. Closing with
+        # unread bytes can reset their socket and discard the error on Windows.
+        self.close_connection = True
+        self.send(status, {"error": reason})
+        remaining = min(self.body_length, 64 << 20)
+        deadline = time.monotonic() + 3
+        while remaining and time.monotonic() < deadline:
+            self.connection.settimeout(max(0.01, deadline - time.monotonic()))
+            chunk = self.rfile.read1(min(remaining, 1 << 20))
+            if not chunk:
+                break
+            remaining -= len(chunk)
 
     def upload(self):
         length = self.body_length
         names = self.headers.get_all("X-Filename", [])
         name = unquote(names[0]).replace("\\", "/").rsplit("/", 1)[-1] if len(names) == 1 else ""
-        if not length or not name or any(ord(char) < 32 for char in name) or convert.extension(name) not in convert.ALL_EXTS:
-            self.close_connection = True
-            reason = convert.UNSUPPORTED.get(convert.extension(name), "unsupported or empty")
-            return self.send(400, {"error": f"Cannot add {name or 'file'}: {reason}"})
+        ext = convert.extension(name)
+        if not length or not name or any(ord(char) < 32 for char in name) or ext not in convert.UPLOAD_EXTS:
+            reason = (convert.OPF_UPLOAD_REASON if ext == "opf"
+                      else convert.UNSUPPORTED.get(ext, "unsupported or empty"))
+            return self.reject_upload(400, f"Cannot add {name or 'file'}: {reason}")
         if not UPLOAD_SLOTS.acquire(blocking=False):
-            self.close_connection = True
-            return self.send(503, {"error": "Too many uploads in progress. Try again shortly."})
+            return self.reject_upload(503, "Too many uploads in progress. Try again shortly.")
         temp = LIBRARY / f".upload-{uuid.uuid4().hex}"
         digest = hashlib.sha256(convert.extension(name).encode())
         deadline = time.monotonic() + UPLOAD_TIMEOUT
@@ -1193,6 +1377,32 @@ class LocalServer(ThreadingHTTPServer):
     allow_reuse_address = False
     allow_reuse_port = False
 
+    library_lock = None
+
+    def lock_library(self):
+        LIBRARY.mkdir(parents=True, exist_ok=True)
+        handle = (LIBRARY / ".bookforge.lock").open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            handle.close()
+            raise OSError(f"Another BookForge instance is using this library: {LIBRARY}") from error
+        self.library_lock = handle
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            if self.library_lock is not None:
+                self.library_lock.close()
+                self.library_lock = None
+
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -1200,19 +1410,27 @@ class LocalServer(ThreadingHTTPServer):
 
 
 def create_server(port=8765):
-    global _DB_INITIALIZED_FOR
-    LIBRARY.mkdir(parents=True, exist_ok=True)
-    db.init(LIBRARY)
-    _DB_INITIALIZED_FOR = LIBRARY.resolve()
-    migrate_readable_library()
+    global _DB_INITIALIZED_FOR, WORKERS, EXPORT_WORKERS, READER_WORKER
     server = LocalServer(("127.0.0.1", port), Handler)
     try:
+        server.lock_library()
+        if STOPPING.is_set():
+            WORKERS, EXPORT_WORKERS, READER_WORKER = _new_workers()
+            STOPPING.clear()
+        reader.startup()
+        convert.startup()
+        db.init(LIBRARY)
+        _DB_INITIALIZED_FOR = LIBRARY.resolve()
+        migrate_readable_library()
         cutoff = time.time() - 86400
         for leftover in LIBRARY.glob(".upload-*"):
             if leftover.is_file() and leftover.stat().st_mtime < cutoff:
                 leftover.unlink(missing_ok=True)
         for book in list_books():  # Resume work interrupted by closing the app.
             book_id = book["id"]
+            if book.get("status") == "ready" and not _reader_exists(book_id, book):
+                db.update_book(book_id, status="failed",
+                               error="Reader file is missing. Retry or add the same file again.")
             if book.get("status") in ("queued", "converting", "preparing"):
                 with book_lock(book_id):
                     queue_conversion(book_id)
@@ -1225,6 +1443,9 @@ def create_server(port=8765):
                         with book_lock(book_id):
                             queue_export(book_id, fmt, resume=True)
     except Exception:
+        if server.library_lock is not None:
+            db.close_all()
+            _DB_INITIALIZED_FOR = None
         server.server_close()
         raise
     return server

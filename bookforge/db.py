@@ -1,5 +1,6 @@
 """Thread-safe SQLite database layer for BookForge."""
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -107,6 +108,7 @@ _BOOK_COLUMNS = frozenset({
     "pages",
     "reader_kind",
     "reader_file",
+    "warning",
     "error",
     "conv_percent",
     "conv_stage",
@@ -147,6 +149,7 @@ CREATE TABLE IF NOT EXISTS books (
     pages INTEGER NOT NULL DEFAULT 0,
     reader_kind TEXT,
     reader_file TEXT,
+    warning TEXT,
     error TEXT,
     conv_percent INTEGER,
     conv_stage TEXT,
@@ -192,7 +195,6 @@ CREATE INDEX IF NOT EXISTS idx_books_added ON books(added DESC);
 """
 
 _lock = threading.RLock()
-_local = threading.local()
 _conns: set[sqlite3.Connection] = set()
 _db_path: Path | None = None
 
@@ -204,8 +206,6 @@ def _close_all_unlocked() -> None:
         except sqlite3.Error:
             pass
     _conns.clear()
-    _local.conn = None
-    _local.db_path = None
 
 
 def _open_connection(path: Path) -> sqlite3.Connection:
@@ -222,15 +222,10 @@ def _get_conn() -> sqlite3.Connection:
     # Caller holds _lock.
     if _db_path is None:
         raise RuntimeError("Database not initialized; call db.init(library_dir) first")
-    conn = getattr(_local, "conn", None)
-    conn_path = getattr(_local, "db_path", None)
-    if conn is not None and conn_path == _db_path and conn in _conns:
-        return conn
-    conn = _open_connection(_db_path)
-    _conns.add(conn)
-    _local.conn = conn
-    _local.db_path = _db_path
-    return conn
+    # All access is serialized, including transactions and shutdown.
+    if not _conns:
+        _conns.add(_open_connection(_db_path))
+    return next(iter(_conns))
 
 
 def _row_to_export(row: sqlite3.Row) -> dict:
@@ -267,6 +262,7 @@ def _row_to_book(row: sqlite3.Row, exports: dict[str, dict] | None = None) -> di
         "zoom": row["zoom"],
         "pages": row["pages"],
         "reader_kind": row["reader_kind"],
+        "warning": row["warning"],
         "reader_file": row["reader_file"],
         "error": row["error"],
         "conv_percent": row["conv_percent"],
@@ -360,17 +356,49 @@ def init(library_dir) -> Path:
         conn = _get_conn()
         conn.executescript(_SCHEMA)
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(books)").fetchall()}
+        if "warning" not in cols:
+            conn.execute("ALTER TABLE books ADD COLUMN warning TEXT")
         if "folder" not in cols:
             conn.execute("ALTER TABLE books ADD COLUMN folder TEXT")
-        conn.commit()
+        # Older concurrent uploads could claim one folder twice. Preserve every
+        # row, but reserve a fresh folder for each additional claimant.
+        with conn:
+            seen = set()
+            for row in conn.execute("SELECT id, folder FROM books ORDER BY added DESC, id").fetchall():
+                folder = row["folder"] or row["id"]
+                if folder.casefold() in seen:
+                    new = unique_folder(lib_path, folder)
+                    conn.execute("UPDATE books SET folder=?, status='failed', error=? WHERE id=?",
+                                 (new, "Folder conflict. Add the same file again to restore this book.", row["id"]))
+                seen.add(folder.casefold())
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_book_folder "
+                         "ON books(COALESCE(NULLIF(folder, ''), id) COLLATE NOCASE)")
     migrate_json_library(lib_path)
     return new_db_path
 
 
 def close_all() -> None:
     """Close all cached SQLite connections across threads."""
+    global _db_path
     with _lock:
         _close_all_unlocked()
+        _db_path = None
+
+
+def _legacy_number(value, cast, default=None):
+    try:
+        number = cast(value)
+        if cast is int:
+            return number if -(2**63) <= number < 2**63 else default
+        return number if math.isfinite(number) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _legacy_text(value, default=None):
+    if isinstance(value, str) and value.isprintable():
+        return value
+    return default
 
 
 def migrate_json_library(library_dir) -> int:
@@ -385,11 +413,12 @@ def migrate_json_library(library_dir) -> int:
         with conn:
             for meta_path in sorted(lib_path.glob("*/meta.json")):
                 folder_id = meta_path.parent.name
-                if folder_id in existing_ids:
+                if (folder_id in existing_ids or not re.fullmatch(r"[0-9a-f]{20}", folder_id)
+                        or meta_path.resolve().parent.parent != lib_path.resolve()):
                     continue
                 try:
                     meta = json.loads(meta_path.read_text("utf-8"))
-                except (OSError, ValueError):
+                except (OSError, ValueError, RecursionError):
                     continue
                 if not isinstance(meta, dict) or meta.get("id") != folder_id:
                     continue
@@ -397,31 +426,26 @@ def migrate_json_library(library_dir) -> int:
                     default_added = meta_path.stat().st_mtime
                 except OSError:
                     default_added = time.time()
-                added = float(meta["added"]) if meta.get("added") is not None else default_added
+                source = _legacy_text(meta.get("source"), "")
+                status = _legacy_text(meta.get("status"))
                 values = {
                     "id": folder_id,
-                    "name": str(meta.get("name") or folder_id),
+                    "name": _legacy_text(meta.get("name"), source or folder_id),
                     "folder": folder_id,
-                    "source": str(meta.get("source") or ""),
-                    "format": str(meta.get("format") or ""),
-                    "status": _normalize_status(meta.get("status")),
-                    "added": added,
-                    "last_opened": meta.get("last_opened"),
-                    "progress": int(meta.get("progress") or 0),
-                    "scroll_offset": float(meta.get("scroll_offset") or 0.0),
-                    "zoom": meta.get("zoom"),
-                    "pages": int(meta.get("pages") or 0),
-                    "reader_kind": meta.get("reader_kind"),
-                    "reader_file": meta.get("reader_file"),
-                    "error": meta.get("error"),
-                    "conv_percent": meta.get("conv_percent"),
-                    "conv_stage": meta.get("conv_stage"),
-                    "conv_started": meta.get("conv_started"),
-                    "conv_updated": meta.get("conv_updated"),
-                    "conv_done": meta.get("conv_done"),
-                    "conv_total": meta.get("conv_total"),
-                    "conv_bytes": meta.get("conv_bytes"),
+                    "source": source,
+                    "format": _legacy_text(meta.get("format"), Path(source).suffix.lstrip(".")),
+                    "status": _normalize_status(status),
+                    "added": _legacy_number(meta.get("added"), float, default_added),
+                    "progress": _legacy_number(meta.get("progress"), int, 0),
+                    "scroll_offset": _legacy_number(meta.get("scroll_offset"), float, 0.0),
+                    "pages": _legacy_number(meta.get("pages"), int, 0),
                 }
+                for key in ("reader_kind", "reader_file", "warning", "error", "conv_stage"):
+                    values[key] = _legacy_text(meta.get(key))
+                for key in ("last_opened", "zoom", "conv_started", "conv_updated"):
+                    values[key] = _legacy_number(meta.get(key), float)
+                for key in ("conv_percent", "conv_done", "conv_total", "conv_bytes"):
+                    values[key] = _legacy_number(meta.get(key), int)
                 cols = ", ".join(values.keys())
                 placeholders = ", ".join("?" for _ in values)
                 cur = conn.execute(
@@ -431,7 +455,19 @@ def migrate_json_library(library_dir) -> int:
                 if cur.rowcount == 0:
                     continue
                 existing_ids.add(folder_id)
-                _sync_exports_unlocked(conn, folder_id, meta.get("exports"))
+                exports = meta.get("exports")
+                if isinstance(exports, dict):
+                    for fmt, entry in exports.items():
+                        if not _legacy_text(fmt) or not isinstance(entry, dict):
+                            continue
+                        fields = {"status": _normalize_status(_legacy_text(entry.get("status")))}
+                        for key in ("stage", "error", "filename"):
+                            fields[key] = _legacy_text(entry.get(key))
+                        for key in ("started", "updated"):
+                            fields[key] = _legacy_number(entry.get(key), float)
+                        for key in ("percent", "done", "total", "bytes", "size"):
+                            fields[key] = _legacy_number(entry.get(key), int)
+                        _upsert_export_unlocked(conn, folder_id, fmt, fields)
                 migrated += 1
     return migrated
 

@@ -5,7 +5,7 @@
 <h1 align="center">BookForge</h1>
 
 <p align="center">
-  Local-first Windows desktop e-book reader and on-demand converter — <strong>68 input formats</strong>, instant reading, SQLite-backed library &amp; bookmarks, and live <strong>0%–100%</strong> conversion tracking.
+  Local-first Windows desktop e-book reader and on-demand converter — <strong>67 input formats</strong>, instant reading, SQLite-backed library &amp; bookmarks, and live <strong>0%–100%</strong> conversion tracking.
 </p>
 
 ---
@@ -38,16 +38,18 @@
 
 ## Supported Formats
 
-**68 input extensions:**
+**67 input extensions:**
 
 | Category | Extensions |
 | --- | --- |
-| E-books &amp; documents (41) | `azw`, `azw3`, `azw4`, `chm`, `docm`, `docx`, `epub`, `fb2`, `fbz`, `htm`, `html`, `htmlz`, `ibooks`, `kepub`, `kf8`, `lit`, `lrf`, `markdown`, `md`, `mobi`, `odt`, `oebzip`, `opf`, `pdb`, `pml`, `pmlz`, `pobi`, `prc`, `rb`, `rtf`, `shtm`, `shtml`, `snb`, `tcr`, `text`, `textile`, `txt`, `txtz`, `updb`, `xhtm`, `xhtml` |
+| E-books &amp; documents (40) | `azw`, `azw3`, `azw4`, `chm`, `docm`, `docx`, `epub`, `fb2`, `fbz`, `htm`, `html`, `htmlz`, `ibooks`, `kepub`, `kf8`, `lit`, `lrf`, `markdown`, `md`, `mobi`, `odt`, `oebzip`, `pdb`, `pml`, `pmlz`, `pobi`, `prc`, `rb`, `rtf`, `shtm`, `shtml`, `snb`, `tcr`, `text`, `textile`, `txt`, `txtz`, `updb`, `xhtm`, `xhtml` |
 | Comics (5) | `cb7`, `cbc`, `cbr`, `cbt`, `cbz` |
 | Images (15) | `bmp`, `gif`, `jfif`, `jp2`, `jpeg`, `jpg`, `jpx`, `pbm`, `pgm`, `png`, `pnm`, `ppm`, `tif`, `tiff`, `webp` |
 | Fixed-layout / Vector (3) | `oxps`, `svg`, `xps` |
 | DjVu (2) | `djv`, `djvu` |
 | Archives / PDF (2) | `pdf`, `zip` (EPUB, OPF bundle, single embedded book, image folder, or zipped HTML) |
+
+A lone `.opf` only lists a book's files, so zip the whole book folder and add that. The batch command also accepts an `.opf` that sits next to its files.
 
 **On-demand export targets (9):** `pdf`, `epub`, `azw3`, `mobi`, `docx`, `txt`, `fb2`, `rtf`, `cbz`.
 
@@ -61,8 +63,8 @@
 
 - **OS:** Windows 10/11 (64-bit) with Edge WebView2 Runtime (pre-installed on Windows 11).
 - **Python:** 64-bit Python 3.12+.
-- **Internet:** Only for first-time setup to download packages, Calibre, and DjVuLibre into the local folder (nothing is installed system-wide).
-- **7-Zip** (optional): For extracting DjVuLibre during setup and reading compressed `.cbr`/`.cb7` comics.
+- **Internet:** Only for first-time setup to download packages, Calibre, DjVuLibre and (if needed) 7-Zip into the local folder (nothing is installed system-wide).
+- **7-Zip:** Used to unpack DjVuLibre and read `.cbr`/`.cb7` comics. Setup uses your installed copy, or downloads a portable one into `tools\`.
 
 ### First-time setup
 
@@ -143,6 +145,8 @@ BookForge/
   tests/
     test_server.py       # HTTP API, security, SQLite migration, bookmarks & export tests
     test_formats.py      # Format conversion test suite
+    test_reader.py       # Reading, exports and responsiveness tests
+    test_desktop.py      # Window bounds, downloads and setup tests
   setup.py               # Portable environment & converter bootstrapper
   requirements.txt       # PyMuPDF, pywebview
   start.bat              # Fallback batch launcher
@@ -160,6 +164,8 @@ BookForge/
 ```bat
 .venv\Scripts\python.exe -m unittest -v tests.test_server
 .venv\Scripts\python.exe -m unittest -v tests.test_formats
+.venv\Scripts\python.exe -m unittest -v tests.test_reader
+.venv\Scripts\python.exe -m unittest -v tests.test_desktop
 ```
 
 ## License

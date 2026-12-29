@@ -8,11 +8,13 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("BookForge")]
 [assembly: AssemblyProduct("BookForge")]
 [assembly: AssemblyDescription("Local e-book reader and converter")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
 
 internal static class BookForgeLauncher
 {
+    private const int StartupWatchMs = 15000;
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -62,6 +64,20 @@ internal static class BookForgeLauncher
                 return 1;
             }
 
+            // The app has no console, so a startup failure would otherwise show nothing at all.
+            if (proc.WaitForExit(StartupWatchMs) && proc.ExitCode != 0)
+            {
+                string details = FindStartupError(File.Exists(pythonExe) ? pythonExe : targetExe, baseDir);
+                MessageBox.Show(
+                    "BookForge could not start.\n\n" +
+                    (details.Length > 0 ? details : "Run start.bat to see the full error.") +
+                    "\n\nIf files are missing, run start.bat to repair the installation.",
+                    "BookForge",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                return 1;
+            }
+
             return 0;
         }
         catch (Exception ex)
@@ -72,6 +88,21 @@ internal static class BookForgeLauncher
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
             return 1;
+        }
+    }
+
+    // Load the app without running it and return the last line of any error, such as a missing package.
+    private static string FindStartupError(string python, string baseDir)
+    {
+        ProcessStartInfo info = new ProcessStartInfo(python, "-c \"import bookforge.__main__\"");
+        info.WorkingDirectory = baseDir;
+        info.UseShellExecute = false;
+        info.CreateNoWindow = true;
+        info.RedirectStandardError = true;
+        using (Process check = Process.Start(info))
+        {
+            string[] lines = check.StandardError.ReadToEnd().Trim().Split('\n');
+            return lines[lines.Length - 1].Trim();
         }
     }
 

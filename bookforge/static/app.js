@@ -58,8 +58,9 @@ const DEFAULT_EXPORT_FORMATS = [
 ];
 
 let books = [], exportFormats = DEFAULT_EXPORT_FORMATS, shown = "", timer, clockTimer, clockOffset = 0, revision = 0, offline = false;
-let book = null, convertBookId = null, zoom = 0, current = 0, scrollOffset = 0, hits = [], bookmarks = [], saveTimer;
+let book = null, convertBookId = null, zoom = 0, current = 0, anchorPage = 0, scrollOffset = 0, hits = [], bookmarks = [], saveTimer;
 let opening = 0, searching = 0, bookmarksReq = 0, restoring = false, pendingBookmarkPage = 0, lastPagesWidth = 0;
+let unsupported = {}, supported = null;
 let themeTouched = false, sidebarTouched = false;
 const clamp01 = v => Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0));
 const clampZoom = v => (typeof v === "number" && Number.isFinite(v) && v > 0) ? Math.max(0.4, Math.min(v, 4)) : 0;
@@ -120,8 +121,9 @@ async function refresh() {
     offline = false;
     if (typeof data.now === "number") clockOffset = data.now - Date.now() / 1000;
     if (Array.isArray(data.exportFormats) && data.exportFormats.length) exportFormats = data.exportFormats;
+    const before = new Map(books.map(b => [b.id, b]));
     for (const b of data.books) {
-      const prior = books.find(old => old.id === b.id);
+      const prior = before.get(b.id);
       if (prior && prior.status !== b.status && b.status === "failed") toast(b.name + ": " + b.error, true);
       if (prior) {
         const prevExports = getExports(prior), nextExports = getExports(b);
@@ -135,6 +137,8 @@ async function refresh() {
       }
     }
     books = data.books;
+    supported = new Set(data.formats);
+    unsupported = data.unsupported || {};
     $("formats").textContent = data.formats.map(f => "." + f).join("  ");
     drawLibrary();
     updateReaderConvertButton();
@@ -212,6 +216,7 @@ function tickClocks() {
     if (Number.isFinite(started)) node.textContent = fmtElapsed(started);
   }
 }
+const rowCache = new Map();
 function drawLibrary() {
   const needle = $("filter").value.trim().toLowerCase();
   const list = books.filter(b => b.name.toLowerCase().includes(needle));
@@ -224,11 +229,19 @@ function drawLibrary() {
   shown = signature;
   $("home").classList.toggle("active", !book && !needle);
   $("count").textContent = books.length;
-  $("list").replaceChildren();
+  const rows = [], usedRows = new Set();
   const appendSection = (name, group, render) => {
     if (!group.length) return;
-    $("list").append(el("h2", {}, name));
-    for (const item of group) $("list").append(render(item));
+    rows.push(el("h2", {}, name));
+    for (const item of group) {
+      // Keep rows that have not changed, so a poll only touches the ones that did.
+      const b = item.b || item, key = b.id + (item.exp ? "/" + item.exp.format : "");
+      const state = JSON.stringify(item.exp ? [b.name, item.exp] : [b.name, b.status, b.error, book?.id === b.id, busy(b) && b]);
+      let cached = rowCache.get(key);
+      if (cached?.state !== state) rowCache.set(key, cached = {state, node: render(item)});
+      usedRows.add(key);
+      rows.push(cached.node);
+    }
   };
   const clampPct = v => Math.max(0, Math.min(100, Math.round(v)));
   const bookRow = b => {
@@ -276,7 +289,9 @@ function drawLibrary() {
   });
   appendSection("Needs attention", list.filter(b => b.status === "failed"), bookRow);
   appendSection("Ready", list.filter(b => b.status === "ready"), bookRow);
-  if (!list.length) $("list").append(el("p", {}, needle ? "No matching books" : "No books yet"));
+  if (!list.length) rows.push(el("p", {}, needle ? "No matching books" : "No books yet"));
+  for (const key of rowCache.keys()) if (!usedRows.has(key)) rowCache.delete(key);
+  $("list").replaceChildren(...rows);
   $("library").hidden = !!book;
   $("empty").hidden = !!books.length;
   $("shelf").hidden = !books.length;
@@ -323,6 +338,8 @@ function readyStatusText(b) {
 function updateReadyCardExports(node, b) {
   const statusEl = node.querySelector(".status");
   if (statusEl) statusEl.textContent = readyStatusText(b);
+  const warning = node.querySelector(".card-warning");
+  if (warning) { warning.textContent = b.warning || ""; warning.hidden = !b.warning; }
   const wrap = node.querySelector(".card-exports");
   if (!wrap) return;
   const act = activeExports(b);
@@ -474,7 +491,8 @@ function card(b) {
     cover.append(el("i", {className:"dot"}), b.format.toUpperCase());
     if (b.status === "failed") actions.append(el("button", {onclick:() => change(b, true)}, icon("retry"), "Retry"));
   }
-  if (b.status !== "converting") actions.append(el("button", {
+  if (busy(b)) actions.append(el("button", {onclick:() => cancelPreparing(b)}, "Cancel"));
+  else actions.append(el("button", {
     className:"remove", title:"Delete from library", onclick:() => {
       $("remove-name").textContent = b.name;
       $("confirm").returnValue = "";
@@ -487,7 +505,7 @@ function card(b) {
     : b.status === "converting"
       ? (b.conv_stage || "Converting…")
       : (b.error || b.status + "…");
-  const extra = ready ? [el("div", {className:"card-exports", hidden:true})] : [];
+  const extra = ready ? [el("div", {className:"card-warning", hidden:true}), el("div", {className:"card-exports", hidden:true})] : [];
   const node = el("article", {className:"card " + b.status, id:b.id}, cover,
     el("strong", {title:b.name}, b.name), el("div", {className:"status"}, info), ...extra, actions);
   node.dataset.status = b.status;
@@ -707,10 +725,10 @@ async function startExport(id, fmt, force = false) {
     const qs = `format=${encodeURIComponent(fmt)}` + (force ? "&force=1" : "");
     const res = await api(`books/${id}/convert?${qs}`, {method: "POST"});
     const target = books.find(x => x.id === id);
-    if (target && res && typeof res === "object") {
+    if (target && res?.export) {
       const prevStatus = getExports(target)[fmt]?.status;
-      target.exports = {...getExports(target), [fmt]: res};
-      if (res.status === "ready" && prevStatus !== "ready") {
+      target.exports = {...getExports(target), [fmt]: res.export};
+      if (res.export.status === "ready" && prevStatus !== "ready") {
         toast(`${target.name} (${fmtLabel(fmt)}) is ready to download`);
       }
     }
@@ -725,14 +743,15 @@ async function startExport(id, fmt, force = false) {
 
 async function deleteExport(id, fmt, isCancel = false) {
   try {
-    await api(`books/${id}/exports/${encodeURIComponent(fmt)}`, {method: "DELETE"});
+    const {export: kept} = await api(`books/${id}/exports/${encodeURIComponent(fmt)}`, {method: "DELETE"});
     const target = books.find(x => x.id === id);
     if (target && target.exports) {
       const next = {...target.exports};
-      delete next[fmt];
+      if (kept) next[fmt] = kept; else delete next[fmt];
       target.exports = next;
     }
-    toast(isCancel ? `Cancelled ${fmtLabel(fmt)} conversion` : `Deleted ${fmtLabel(fmt)} export`);
+    toast((isCancel ? `Cancelled ${fmtLabel(fmt)} conversion` : kept ? `Dismissed ${fmtLabel(fmt)} error` : `Deleted ${fmtLabel(fmt)} export`)
+      + (kept ? ". The earlier file is still here." : ""));
     drawLibrary();
     updateReaderConvertButton();
     if (convertDialog.open && convertBookId === id) syncConvertDialog();
@@ -753,6 +772,11 @@ $("convert-open").onclick = () => { if (book) openConvert(book.id); };
 $("convert-close").onclick = () => convertDialog.close();
 convertDialog.onclick = e => { if (e.target === convertDialog) convertDialog.close(); };
 convertDialog.onclose = () => { convertBookId = null; };
+async function cancelPreparing(b) {
+  try { await api(`books/${b.id}/cancel`, {method:"POST"}); }
+  catch (error) { toast(error.message, true); }
+  refresh();
+}
 async function change(b, retry) {
   try {
     await api("books/" + b.id + (retry ? "/retry" : ""), {method: retry ? "POST" : "DELETE"});
@@ -779,7 +803,22 @@ function sendFile(file, bar, label) {
     xhr.send(file);
   });
 }
-async function upload(files) {
+// Refusing a file here means a large one is not sent only to be turned away.
+function refusal(name) {
+  const lower = name.toLowerCase(), dot = lower.lastIndexOf(".");
+  const ext = lower.endsWith(".fb2.zip") ? "fbz" : lower.endsWith(".kepub.epub") ? "kepub" : dot > 0 ? lower.slice(dot + 1) : "";
+  if (Object.hasOwn(unsupported, ext)) return unsupported[ext];
+  return supported && !supported.has(ext) ? (ext ? `.${ext} files are not supported` : "Files without an extension are not supported") : "";
+}
+let uploading = Promise.resolve();
+// One batch at a time: the server only accepts two uploads at once.
+function upload(files) { return uploading = uploading.then(() => uploadBatch(files)); }
+async function uploadBatch(files) {
+  files = files.filter(file => {
+    const reason = refusal(file.name);
+    if (reason) toast(file.name + " · " + reason, true);
+    return !reason;
+  });
   const pending = files.map(file => {
     const bar = el("progress", {value:0, max:1}), label = el("small", {}, "Waiting");
     const item = el("div", {}, el("span", {}, file.name), label, bar);
@@ -846,7 +885,7 @@ async function openBook(id) {
   if (narrow.matches) sidebar(false);
   hits = [];
   zoom = clampZoom(book.zoom);
-  current = Math.max(0, Math.min(book.progress || 0, book.sizes.length - 1));
+  current = anchorPage = Math.max(0, Math.min(book.progress || 0, book.sizes.length - 1));
   scrollOffset = clamp01(typeof book.scroll_offset === "number" ? book.scroll_offset : 0);
   $("library").hidden = true;
   $("reader").hidden = false;
@@ -869,11 +908,12 @@ async function openBook(id) {
   requestAnimationFrame(() => requestAnimationFrame(() => {
     if (request === opening) restoring = false;
   }));
+  if (book.warning) toast(book.name + ": " + book.warning, true);
   $("pages").focus();
 }
 
 function layout(restoreOffset = null) {
-  const keep = current;
+  const keep = anchorPage;
   const ratio = restoreOffset !== null ? clamp01(restoreOffset) : scrollOffset;
   clearPages();
   const availableWidth = Math.max(1, viewport.clientWidth - 2 * PAGE_PADDING);
@@ -1003,6 +1043,13 @@ function drawHits(node) {
   }
 }
 
+// The page at the top edge of the view is what gets saved. "current" is the page being read,
+// which can be the one after it, so restoring from that would jump ahead.
+function updateAnchor() {
+  anchorPage = pageAt(viewport.scrollTop * scrollScale + PAGE_GAP);
+  scrollOffset = pageScrollRatio(anchorPage);
+}
+
 function pageScrollRatio(index) {
   const page = pageLayout[index];
   if (!page) return 0;
@@ -1025,7 +1072,7 @@ function track(silent = false) {
   updateBookmarkButton();
   syncPages();
   if (silent === true || restoring) return;
-  scrollOffset = pageScrollRatio(current);
+  updateAnchor();
   clearTimeout(saveTimer);
   saveTimer = setTimeout(persist, 500);
 }
@@ -1039,21 +1086,45 @@ function persist() {
   const prevPage = book.progress || 0;
   const prevScroll = clamp01(typeof book.scroll_offset === "number" ? book.scroll_offset : 0);
   const prevZoom = clampZoom(book.zoom);
-  if (prevPage === current && Math.abs(prevScroll - ratio) < 0.001 && Math.abs(prevZoom - z) < 0.001) return;
-  book.progress = current;
+  if (prevPage === anchorPage && Math.abs(prevScroll - ratio) < 0.001 && Math.abs(prevZoom - z) < 0.001) return;
+  book.progress = anchorPage;
   book.scroll_offset = ratio;
   book.zoom = z || null;
   const entry = books.find(x => x.id === book.id);
   if (entry) {
-    entry.progress = current;
+    entry.progress = anchorPage;
     entry.scroll_offset = ratio;
     entry.zoom = z || null;
   }
-  const qs = `page=${current}&scroll=${ratio.toFixed(4)}&zoom=${z ? z.toFixed(4) : 0}`;
-  api(`books/${book.id}/progress?${qs}`, {method:"POST", keepalive:true})
-    .catch(() => toast("Could not save reading position", true));
+  unsaved.set(book.id, `page=${anchorPage}&scroll=${ratio.toFixed(4)}&zoom=${z ? z.toFixed(4) : 0}`);
+  saveProgress();
 }
-addEventListener("pagehide", persist);
+// Positions not yet stored, newest per book. Sent one at a time so an older one cannot arrive last.
+const unsaved = new Map();
+let savingProgress = false, saveFailed = false;
+const postProgress = (id, qs) => api(`books/${id}/progress?${qs}`, {method:"POST", keepalive:true});
+async function saveProgress() {
+  if (savingProgress) return;
+  savingProgress = true;
+  while (unsaved.size) {
+    const [id, qs] = unsaved.entries().next().value;
+    try {
+      await postProgress(id, qs);
+      saveFailed = false;
+      if (unsaved.get(id) === qs) unsaved.delete(id);
+    } catch {
+      if (!books.some(b => b.id === id)) { unsaved.delete(id); continue; }
+      if (!saveFailed) toast("Could not save reading position. Retrying…", true);
+      saveFailed = true;
+      await new Promise(done => setTimeout(done, 3000));
+    }
+  }
+  savingProgress = false;
+}
+addEventListener("pagehide", () => {
+  persist();
+  for (const [id, qs] of unsaved) postProgress(id, qs).catch(() => {});
+});
 
 function updateBookmarkButton() {
   const btn = $("toolbar-bookmark");
@@ -1175,7 +1246,8 @@ function closeBook() {
   refresh();
 }
 function setZoom(value) {
-  const ratio = pageScrollRatio(current);
+  updateAnchor();
+  const ratio = scrollOffset;
   zoom = value ? Math.max(0.4, Math.min(value, 4)) : 0;
   $("zoom-fit").textContent = zoom ? Math.round(zoom * 100) + "%" : "Fit";
   layout(ratio);

@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -29,7 +31,7 @@ import pymupdf  # noqa: E402
 from bookforge import convert  # noqa: E402
 
 # Each conversion is its own Calibre process, so run several at once.
-WORKERS = min(10, os.cpu_count() or 2)
+WORKERS = min(6, os.cpu_count() or 2)
 MARK = "ZEBRAQUARTZ"
 CHAPTERS = ["Alpha Chapter", "Beta Chapter", "Gamma Chapter"]
 HTML = ("<html><head><meta charset='utf-8'><title>Sample</title></head><body>"
@@ -453,8 +455,9 @@ class FormatTests(unittest.TestCase):
         for ext in ("cbr", "cb7"):
             with self.subTest(ext=ext), mock.patch.object(convert, "find_tool", without):
                 out = self.dir / f"no7zip-{ext}.pdf"
-                convert.to_pdf(self.fixture(ext), out)
-                self.assertEqual(pdf_text(out)[0], 2)
+                with convert.MUPDF_LOCK:  # in this process, where find_tool is patched
+                    convert._to_pdf(self.fixture(ext), out)
+                    self.assertEqual(pdf_text(out)[0], 2)
 
     def test_webp_comic_pages(self):
         page = self.fixture("webp").read_bytes()
@@ -475,7 +478,8 @@ class FormatTests(unittest.TestCase):
                 with self.assertRaises(convert.ConversionError):
                     job.result()
                 self.assertFalse(out.exists())
-                self.assertFalse(out.with_name(out.name + ".part").exists())
+
+        self.assertEqual(list(self.dir.glob("bookforge-*.part")), [])
 
     def test_lone_opf_is_explained(self):
         folder = self.dir / "lonely"
@@ -484,6 +488,187 @@ class FormatTests(unittest.TestCase):
         shutil.copyfile(self.fixture("opf"), source)
         with self.assertRaisesRegex(convert.ConversionError, "zip"):
             convert.to_pdf(source, folder / "out.pdf")
+
+    def test_opf_is_refused_as_an_upload_but_converts_next_to_its_files(self):
+        self.assertEqual(convert.ALL_EXTS - convert.UPLOAD_EXTS, {"opf"})
+        self.assertIn("zip", convert.OPF_UPLOAD_REASON.lower())
+        self.assertIn(MARK, self.converted(self.fixture("opf"))[1])
+
+    def test_opf_must_not_list_files_outside_its_folder(self):
+        folder = self.dir / "climbing"
+        folder.mkdir()
+        original = self.fixture("opf").read_text("utf-8")
+        for href in ("../page.html", "%2e%2e/page.html", (self.dir / "page.html").as_uri()):
+            with self.subTest(href=href):
+                source = folder / "content.opf"
+                source.write_text(original.replace("page.html", href), encoding="utf-8")
+                with self.assertRaisesRegex(convert.ConversionError, "outside"):
+                    convert._check_opf(source)
+
+    def test_zip_contents(self):
+        cases = {
+            "book": {"a.pdf": b"", "1.png": b"", "2.png": b""},
+            "images": {"1.png": b"", "2.png": b"", "a.txt": b""},
+            "epub": {"mimetype": b"", "META-INF/container.xml": b"", "1.png": b"", "2.png": b"", "3.png": b""},
+            "opf": {"content.opf": b"", "a.html": b"", "1.png": b"", "2.png": b"", "3.png": b""},
+            "web": {"index.html": b"", "__MACOSX/a.pdf": b""},
+        }
+        for kind, entries in cases.items():
+            with self.subTest(kind=kind):
+                source = self.dir / f"kind-{kind}.zip"
+                zipped(source, entries)
+                self.assertEqual(convert.zip_contents(source)[0], kind)
+
+    def test_book_zipped_with_loose_images_exports_the_book(self):
+        source, out = self.dir / "book-and-images.zip", self.dir / "book-and-images.cbz"
+        png = self.fixture("png").read_bytes()
+        zipped(source, {"a.pdf": self.fixture("pdf").read_bytes(), "1.png": png, "2.png": png})
+        self.assertIn(MARK, self.converted(source)[1])
+        convert.export_to(source, out, "cbz")
+        with zipfile.ZipFile(out) as z:
+            self.assertEqual(len(z.namelist()), 1)
+            self.assertNotEqual(z.read(z.namelist()[0]), png)
+
+    def test_only_own_temporary_files_are_touched(self):
+        folder = self.dir / "parts"
+        folder.mkdir()
+        mine = folder / "out.pdf.part"
+        mine.write_text("keep me")
+        with ThreadPoolExecutor(3) as pool:
+            jobs = [pool.submit(convert.to_pdf, self.fixture("pdf"), folder / "out.pdf") for _ in range(3)]
+        for job in jobs:
+            job.result()
+        with self.assertRaises(convert.ConversionError):
+            convert.to_pdf(self.dir / "missing.pdf", folder / "missing-out.pdf")
+        self.assertEqual(mine.read_text(), "keep me")
+        self.assertEqual({p.name for p in folder.iterdir()}, {"out.pdf", "out.pdf.part"})
+
+    def test_print_replica_pdf_is_streamed_out_unchanged(self):
+        pdf = b"%PDF-1.4" + bytes(3 << 20) + b"%%EOF"
+        source, out = self.dir / "big.azw4", self.dir / "big.pdf"
+        azw4(source, pdf + b"trailing")
+        self.assertTrue(convert._extract_azw4_pdf(source, out))
+        self.assertEqual(out.read_bytes(), pdf)
+        for data in (b"", b"no pdf in here", b"%%EOF then %PDF-"):
+            source.write_bytes(data)
+            self.assertFalse(convert._extract_azw4_pdf(source, out))
+
+    def test_archive_limits(self):
+        zeros = bytes(5 << 20)
+        cases = {"zip": self.dir / "bomb.cbz", "tar": self.dir / "bomb.cbt", "7z": self.dir / "bomb.cb7"}
+        with zipfile.ZipFile(cases["zip"], "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("1.png", zeros)
+        with tarfile.open(cases["tar"], "w:gz") as t:
+            info = tarfile.TarInfo("1.png")
+            info.size = len(zeros)
+            t.addfile(info, io.BytesIO(zeros))
+        (self.dir / "zeros").write_bytes(zeros)
+        run("7z", "a", "-t7z", cases["7z"], "zeros", cwd=self.dir)
+        for limit in ({"MAX_UNPACKED_BYTES": 1 << 20}, {"_RATIO_FREE_BYTES": 1 << 20}, {"MAX_UNPACKED_FILES": 0}):
+            for kind, source in cases.items():
+                with self.subTest(kind=kind, limit=limit), mock.patch.multiple(convert, **limit):
+                    dest = Path(tempfile.mkdtemp(dir=self.dir))
+                    with self.assertRaisesRegex(convert.ConversionError, "too (big|many)"):
+                        convert._extract(source, dest)
+                    self.assertEqual(list(dest.iterdir()), [])
+        with self.subTest("before Calibre sees it"), mock.patch.object(convert, "MAX_UNPACKED_BYTES", 1 << 20):
+            with self.assertRaisesRegex(convert.ConversionError, "too big"):
+                convert._check_zip_size(cases["zip"])
+
+    def test_nested_archives_share_one_limit(self):
+        inner = io.BytesIO()
+        with zipfile.ZipFile(inner, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("1.png", bytes(700_000))
+        source = self.dir / "nested.cbc"
+        zipped(source, {"a.cbz": inner.getvalue(), "b.cbz": inner.getvalue()})
+        with mock.patch.object(convert, "MAX_UNPACKED_BYTES", 1_000_000):
+            with self.assertRaisesRegex(convert.ConversionError, "too big"):
+                convert._collect_comic_images(source, self.dir / "nested")
+
+    def test_extraction_can_be_cancelled(self):
+        class After:  # an event that is set once it has been asked a few times
+            def __init__(self, calls):
+                self.calls = calls
+
+            def is_set(self):
+                self.calls -= 1
+                return self.calls < 0
+        entries = {f"{n}.png": b"x" for n in range(20)}
+        zipped(self.dir / "cancel.cbz", entries)
+        with tarfile.open(self.dir / "cancel.cbt", "w") as t:
+            for name in entries:
+                info = tarfile.TarInfo(name)
+                info.size = 1
+                t.addfile(info, io.BytesIO(b"x"))
+        for name in ("cancel.cbz", "cancel.cbt"):
+            with self.subTest(name=name):
+                dest = Path(tempfile.mkdtemp(dir=self.dir))
+                with self.assertRaisesRegex(convert.ConversionError, "Cancelled"):
+                    convert._extract(self.dir / name, dest, cancel_event=After(5))
+                self.assertIn(len(list(dest.iterdir())), range(1, 10))
+
+    def test_failing_progress_callback_does_not_hang_the_tool(self):
+        def fail(info):
+            raise RuntimeError("database is locked")
+        script = "for n in range(20000): print(n % 100, '% working on it', sep='')"
+        started = time.monotonic()
+        convert._run([sys.executable, "-c", script], str(self.dir), timeout=30, on_progress=fail, parse_calibre=True)
+        self.assertLess(time.monotonic() - started, 20)
+        convert.to_pdf(self.fixture("pdf"), self.dir / "callback.pdf", on_progress=fail)
+
+    def test_pages_outside_the_book_are_not_pulled_in(self):
+        """Calibre follows a page's links to other local pages, wherever those are."""
+        folder = self.dir / "links" / "book"
+        folder.mkdir(parents=True)
+        page = "<html><head><title>t</title></head><body>{}</body></html>".format
+        (folder.parent / "secret.html").write_text(page("<p>TOPSECRET</p>"), encoding="utf-8")
+        climb = "../" * 20 + (folder.parent / "secret.html").resolve().as_posix()[3:]
+        inside = '<p>first</p><a href="two.html">2</a>'
+        (folder / "two.html").write_text(page("<p>INSIDE</p>"), encoding="utf-8")
+        cases = {"plain.html": inside, "relative.html": inside + '<a href="../secret.html">x</a>',
+                 "encoded.htm": "<p>first</p><a href='%2e%2e/&#115;ecret.html#a'>x</a>"}
+        for name, body in cases.items():
+            (folder / name).write_text(page(body), encoding="utf-8")
+        index = page(f'{inside}<a href="{climb}">x</a>')
+        zipped(folder / "site.zip", {"index.html": index, "two.html": page("<p>INSIDE</p>")})
+        zipped(folder / "book.htmlz", {"index.html": index})
+        names = [*cases, "site.zip", "book.htmlz"]
+        jobs = {n: self.pool.submit(convert.export_to, folder / n, folder / (n + ".out"), "txt") for n in names}
+        for name, job in jobs.items():
+            with self.subTest(name=name):
+                job.result()
+                text = (folder / (name + ".out")).read_text("utf-8")
+                self.assertNotIn("TOPSECRET", text)
+                if name in ("plain.html", "site.zip"):
+                    self.assertIn("INSIDE", text)
+
+    def test_shutdown_stops_jobs_and_startup_allows_new_ones(self):
+        self.addCleanup(convert.startup)
+        failures = []
+
+        def job():
+            try:
+                convert._run([sys.executable, "-c", "import time; time.sleep(60)"], str(self.dir))
+            except convert.ConversionError as error:
+                failures.append(str(error))
+        # The shared conversions must be finished: shutdown() stops everything.
+        for _, future in list(self.jobs.values()):
+            future.exception()
+        thread = threading.Thread(target=job)
+        thread.start()
+        while not convert._CHILDREN:
+            time.sleep(0.01)
+        started = time.monotonic()
+        convert.shutdown()
+        convert.shutdown()
+        self.assertLess(time.monotonic() - started, 2)
+        thread.join(5)
+        self.assertEqual(failures, ["Cancelled"])
+        with self.assertRaisesRegex(convert.ConversionError, "Cancelled"):
+            convert.to_pdf(self.fixture("pdf"), self.dir / "closed.pdf")
+        convert.startup()
+        convert.startup()
+        convert.to_pdf(self.fixture("pdf"), self.dir / "reopened.pdf")
 
     def test_unsupported_types_are_explained(self):
         samples = {"book.kfx": b"CONT", "book.azw1": b"TPZ0", "book.tpz": b"TPZ0", "comic.cba": bytes(7) + b"**ACE**",

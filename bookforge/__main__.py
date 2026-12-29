@@ -167,24 +167,26 @@ def main():
             if shut_down:
                 return
             shut_down = True
-        try:
-            getattr(server, "cancel_all", lambda: None)()
-        except Exception:
-            pass
+        # Native libraries may be stuck in a non-interruptible call. Only the
+        # standalone CLI owns this process, never terminate an embedding host.
+        if __name__ == "__main__":
+            watchdog = threading.Timer(5, os._exit, args=(0,))
+            watchdog.daemon = True
+            watchdog.start()
+        server.STOPPING.set()
         if stop_loop:
             try:
                 app.shutdown()
             except Exception:
                 pass
         try:
-            app.server_close()
-        except Exception:
-            pass
-        if db is not None:
+            server.shutdown_workers()
+        finally:
             try:
-                db.close_all()
-            except Exception:
-                pass
+                if db is not None:
+                    db.close_all()
+            finally:
+                app.server_close()
 
     if not use_native:
         _serve_fallback(app, url, open_browser=not args.no_window, shutdown=shutdown)

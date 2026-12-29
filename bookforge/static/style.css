@@ -102,6 +102,7 @@ button.cover:hover { border-color:var(--edge) }
 .cover:hover img { transform:translateY(-3px) }
 .card strong { font-weight:600 }
 .status { color:var(--muted); font-size:12px; overflow-wrap:anywhere }
+.card-warning { color:var(--danger); font-size:12px; overflow-wrap:anywhere }
 .card-exports { display:flex; flex-direction:column; gap:5px; margin-top:2px }
 .exp-chip { width:100%; display:flex; flex-direction:column; align-items:stretch; gap:4px; padding:5px 7px; border:1px solid var(--line); border-radius:7px; background:var(--panel); color:var(--ink); text-align:left; font-size:11px }
 .exp-chip:hover { border-color:var(--accent); background:var(--hover) }
@@ -197,6 +198,7 @@ dialog::backdrop { background:#0007 }
 #convert-close { flex:none; padding:5px; color:var(--muted) }
 #convert-close:hover { color:var(--ink) }
 #convert-body { overflow:auto; padding:14px 16px 16px; display:flex; flex-direction:column; gap:10px; min-height:0 }
+#convert-body>* { flex-shrink:0 }
 .convert-original { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:11px 13px; border:1px solid var(--line); border-radius:10px; background:var(--bg) }
 .convert-section-label { font-size:11px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--muted); margin:6px 2px 0 }
 #convert-list { display:flex; flex-direction:column; border:1px solid var(--line); border-radius:10px; overflow:hidden; background:var(--bg) }

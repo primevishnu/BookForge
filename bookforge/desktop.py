@@ -11,6 +11,7 @@ DEFAULT_WIDTH = 1280
 DEFAULT_HEIGHT = 820
 MIN_WIDTH = 720
 MIN_HEIGHT = 500
+MAX_PIXELS = 30000
 BACKGROUND_COLOR = "#111113"
 STORAGE_DIR = convert.ROOT / ".webview"
 
@@ -46,53 +47,91 @@ def _to_int(value):
     return None
 
 
-def _load_bounds(get_setting):
-    width = DEFAULT_WIDTH
-    height = DEFAULT_HEIGHT
-    x = None
-    y = None
-    if get_setting is None:
-        return width, height, x, y
+def _enable_dpi_awareness():
+    """pywebview does this too, but the saved bounds have to be checked before it starts."""
+    if os.name == "nt":
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            pass
+
+
+def _dpi_scale():
+    """Physical pixels per logical pixel. pywebview sizes windows in logical pixels."""
+    if os.name == "nt":
+        try:
+            return (ctypes.windll.user32.GetDpiForSystem() or 96) / 96
+        except (AttributeError, OSError):
+            pass
+    return 1.0
+
+
+def _work_area(x, y, width, height):
+    """Logical (left, top, right, bottom) of the usable area of the monitor nearest to a window."""
+    if os.name != "nt":
+        return None
+    from ctypes import wintypes
+
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
 
     try:
-        raw_w = _to_int(get_setting("window_width", DEFAULT_WIDTH))
-        raw_h = _to_int(get_setting("window_height", DEFAULT_HEIGHT))
-        raw_x = _to_int(get_setting("window_x", None))
-        raw_y = _to_int(get_setting("window_y", None))
-    except Exception:
-        return width, height, x, y
+        user32 = ctypes.WinDLL("user32")
+        user32.MonitorFromRect.argtypes = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD]
+        user32.MonitorFromRect.restype = wintypes.HMONITOR
+        user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MonitorInfo)]
+        scale = _dpi_scale()
+        rect = wintypes.RECT(*(int(v * scale) for v in (x, y, x + width, y + height)))
+        info = MonitorInfo(cbSize=ctypes.sizeof(MonitorInfo))
+        nearest = 2
+        if not user32.GetMonitorInfoW(user32.MonitorFromRect(ctypes.byref(rect), nearest), ctypes.byref(info)):
+            return None
+        work = info.rcWork
+        return tuple(int(v / scale) for v in (work.left, work.top, work.right, work.bottom))
+    except (AttributeError, OSError, ctypes.ArgumentError):
+        return None
 
-    if raw_w is not None and raw_w >= MIN_WIDTH:
-        width = raw_w
-    if raw_h is not None and raw_h >= MIN_HEIGHT:
-        height = raw_h
-    if raw_x is not None and raw_y is not None and raw_x > -10000 and raw_y > -10000:
-        x, y = raw_x, raw_y
+
+def _fit_to_screen(width, height, x, y, area):
+    """Shrink and move a window so all of it is inside area."""
+    left, top, right, bottom = area
+    width = max(MIN_WIDTH, min(width, right - left))
+    height = max(MIN_HEIGHT, min(height, bottom - top))
+    if x is not None and y is not None:
+        x = max(left, min(x, right - width))
+        y = max(top, min(y, bottom - height))
     return width, height, x, y
 
 
-def _read_window_bounds(window):
-    native = getattr(window, "native", None)
-    if native is not None:
+def _load_bounds(get_setting):
+    width, height, x, y = DEFAULT_WIDTH, DEFAULT_HEIGHT, None, None
+    if get_setting is not None:
         try:
-            state = native.WindowState.ToString()
-            if state in ("Maximized", "Minimized"):
-                bounds = native.RestoreBounds
-                return (
-                    _to_int(bounds.Width),
-                    _to_int(bounds.Height),
-                    _to_int(bounds.X),
-                    _to_int(bounds.Y),
-                )
+            raw_w, raw_h, raw_x, raw_y = (
+                _to_int(get_setting(key, None))
+                for key in ("window_width", "window_height", "window_x", "window_y"))
         except Exception:
-            pass
+            raw_w = raw_h = raw_x = raw_y = None
+        if raw_w is not None and MIN_WIDTH <= raw_w <= MAX_PIXELS:
+            width = raw_w
+        if raw_h is not None and MIN_HEIGHT <= raw_h <= MAX_PIXELS:
+            height = raw_h
+        if raw_x is not None and raw_y is not None and max(abs(raw_x), abs(raw_y)) <= MAX_PIXELS:
+            x, y = raw_x, raw_y
+    # The monitor it was last on may be gone, smaller, or scaled differently now.
+    area = _work_area(x or 0, y or 0, width, height)
+    return _fit_to_screen(width, height, x, y, area) if area else (width, height, x, y)
+
+
+def _read_window_bounds(window):
+    """Logical (width, height, x, y) the window has, or returns to, when not maximized."""
     try:
-        return (
-            _to_int(window.width),
-            _to_int(window.height),
-            _to_int(window.x),
-            _to_int(window.y),
-        )
+        native = window.native
+        normal = native.WindowState.ToString() == "Normal"
+        bounds = native.Bounds if normal else native.RestoreBounds
+        scale = _dpi_scale()  # WinForms reports physical pixels
+        return tuple(_to_int(v / scale) for v in (bounds.Width, bounds.Height, bounds.X, bounds.Y))
     except Exception:
         return None, None, None, None
 
@@ -109,6 +148,8 @@ def run_window(url, icon_path=None, on_close=None, get_setting=None, set_setting
         _log(f"pywebview unavailable, falling back to browser window: {error}", stderr=True)
         return False
 
+    webview.settings["ALLOW_DOWNLOADS"] = True  # off by default, which silently blocks every download
+    _enable_dpi_awareness()
     width, height, x, y = _load_bounds(get_setting)
 
     try:
@@ -153,7 +194,7 @@ def run_window(url, icon_path=None, on_close=None, get_setting=None, set_setting
         try:
             set_setting("window_width", w)
             set_setting("window_height", h)
-            if pos_x is not None and pos_y is not None and pos_x > -10000 and pos_y > -10000:
+            if pos_x is not None and pos_y is not None:
                 set_setting("window_x", pos_x)
                 set_setting("window_y", pos_y)
             bounds_saved = True

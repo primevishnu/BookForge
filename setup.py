@@ -18,17 +18,24 @@ CACHE = ROOT / "_dl"
 TOOLS = ROOT / "tools"
 
 PACKAGES = (
-    ("calibre", "ebook-convert.exe", "calibre.msi",
+    ("calibre", ("ebook-convert.exe", "calibre-debug.exe"), "calibre.msi",
      "https://github.com/kovidgoyal/calibre/releases/download/v9.21.0/calibre-64bit-9.21.0.msi",
      "7cf0b104dc427adebd89284b6d3324da687be29a14a956ec734c14557d9d682c"),
-    ("djvulibre", "ddjvu.exe", "djvu.exe",
+    ("djvulibre", ("ddjvu.exe", "djvused.exe", "djvutxt.exe"), "djvu.exe",
      "https://downloads.sourceforge.net/project/djvu/DjVuLibre_Windows/3.5.29%2B4.12/DjVuLibre-3.5.29_DjView-4.12_Setup.exe",
      "92233fbf891c63f3fb7a0b5e1ce108baa4c29a40c89a442d1313f883aae84670"),
 )
+# Only fetched when 7-Zip is not installed. The small 7zr.exe can unpack the full 7-Zip,
+# which is what unpacks DjVuLibre and reads .cbr and .cb7 comics.
+SEVEN_ZIP = ("7zip", ("7z.exe", "7z.dll"), "7z-setup.exe",
+             "https://github.com/ip7z/7zip/releases/download/25.01/7z2501-x64.exe",
+             "78afa2a1c773caf3cf7edf62f857d2a8a5da55fb0fff5da416074c0d28b2b55f")
+SEVEN_ZIP_BOOTSTRAP = ("7zr.exe", "https://github.com/ip7z/7zip/releases/download/25.01/7zr.exe",
+                       "27cbe3d5804ad09e90bbcaa916da0d5c3b0be9462d0e0fb6cb54be5ed9030875")
 
 
-def contains_executable(folder, executable):
-    return any(path.is_file() for path in folder.rglob(executable))
+def contains_executables(folder, names):
+    return all(any(path.is_file() for path in folder.rglob(name)) for name in names)
 
 
 def check_hash(path, expected):
@@ -55,6 +62,10 @@ def download(filename, url, expected):
 
 
 def find_7zip():
+    """Path of 7z.exe in tools or installed on this computer, or None."""
+    portable = next((TOOLS / SEVEN_ZIP[0]).rglob("7z.exe"), None)
+    if portable:
+        return str(portable)
     found = shutil.which("7z.exe")
     if found:
         return found
@@ -64,16 +75,16 @@ def find_7zip():
             candidate = Path(base) / "7-Zip" / "7z.exe"
             if candidate.is_file():
                 return str(candidate)
-    raise RuntimeError("DjVuLibre extraction requires 7z.exe. Put portable 7-Zip on PATH or use an existing installation.")
+    return None
 
 
-def setup_tool(name, executable, filename, url, expected):
+def setup_tool(name, executables, filename, url, expected):
     target = TOOLS / name
     if target.exists():
         if (CACHE / filename).exists():
             check_hash(CACHE / filename, expected)
-        if not contains_executable(target, executable):
-            raise RuntimeError(f"{target} exists without {executable}. Let any current extraction finish, then run setup again.")
+        if not contains_executables(target, executables):
+            raise RuntimeError(f"{target} exists without {' and '.join(executables)}. Let any current extraction finish, then run setup again.")
         return
 
     installer = download(filename, url, expected)
@@ -86,13 +97,14 @@ def setup_tool(name, executable, filename, url, expected):
             subprocess.run([str(msiexec), "/a", str(installer), "/qn", "/norestart",
                             f"TARGETDIR={stage}"], check=True)
         else:
-            subprocess.run([find_7zip(), "x", "-y", f"-o{stage}", str(installer)], check=True)
-        if not contains_executable(stage, executable):
-            raise RuntimeError(f"Extraction did not produce {executable}.")
+            unpacker = str(download(*SEVEN_ZIP_BOOTSTRAP)) if name == SEVEN_ZIP[0] else find_7zip()
+            subprocess.run([unpacker, "x", "-y", f"-o{stage}", str(installer)], check=True)
+        if not contains_executables(stage, executables):
+            raise RuntimeError(f"Extraction did not produce {' and '.join(executables)}.")
         try:
             stage.rename(target)
         except FileExistsError:
-            if not contains_executable(target, executable):
+            if not contains_executables(target, executables):
                 raise
 
 
@@ -111,7 +123,9 @@ def parse_requirements(path):
 
 
 def check_environment():
-    if not PYTHON.is_file() or not all(contains_executable(TOOLS / name, exe) for name, exe, *_ in PACKAGES):
+    if not PYTHON.is_file() or not all(contains_executables(TOOLS / name, exes) for name, exes, *_ in PACKAGES):
+        return 1
+    if not find_7zip():
         return 1
     requirements = parse_requirements(ROOT / "requirements.txt")
     check = (
@@ -139,6 +153,8 @@ def main():
         if not PYTHON.is_file():
             venv.EnvBuilder(with_pip=True).create(ENV)
         subprocess.run([str(PYTHON), "-m", "pip", "install", "-r", str(ROOT / "requirements.txt")], check=True)
+        if not find_7zip():
+            setup_tool(*SEVEN_ZIP)
         for package in PACKAGES:
             setup_tool(*package)
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
