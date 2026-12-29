@@ -10,7 +10,7 @@
 </head>
 <body data-theme="dark">
 <aside id="sidebar">
-  <div class="brand"><i data-icon="books"></i>BookForge<button id="collapse" title="Hide sidebar (Ctrl+B)" data-icon="panel"></button></div>
+  <div class="brand"><img src="/icon.png" width="26" height="26" alt="">BookForge<button id="collapse" title="Hide sidebar (Ctrl+B)" data-icon="panel"></button></div>
   <button id="add" class="primary" data-icon="plus">Add books</button>
   <input id="files" type="file" multiple hidden>
   <label class="field"><i data-icon="search"></i><input id="filter" type="search" placeholder="Search library" aria-label="Search library"></label>
@@ -46,8 +46,39 @@
       <div class="local" data-icon="lock">Your files stay on this device</div>
     </div>
     <div id="shelf" hidden>
-      <div class="heading"><h1 id="heading">All books</h1><button id="more" data-icon="plus">Add books</button></div>
+      <section id="resume" hidden aria-label="Continue reading">
+        <img id="resume-cover" alt="">
+        <div class="resume-info">
+          <span class="eyebrow">Continue reading</span>
+          <h1 id="resume-title"></h1>
+          <div id="resume-position"></div>
+          <progress id="resume-progress" max="100"></progress>
+        </div>
+        <button class="primary" id="resume-open">Resume<i data-icon="arrow"></i></button>
+      </section>
+      <div class="heading">
+        <h1 id="heading">All books</h1>
+        <select id="collection" aria-label="Filter books">
+          <option value="all">All books</option>
+          <option value="reading">Reading</option>
+          <option value="unread">Unread</option>
+          <option value="finished">Finished</option>
+          <option value="exports">With exports</option>
+        </select>
+        <select id="sort" aria-label="Sort books">
+          <option value="added">Newest first</option>
+          <option value="recent">Last opened</option>
+          <option value="title">Title A–Z</option>
+          <option value="progress">Most read</option>
+        </select>
+        <div id="views" role="group" aria-label="Library layout">
+          <button id="grid-view" data-icon="grid" aria-label="Grid view" title="Grid view"></button>
+          <button id="list-view" data-icon="contents" aria-label="List view" title="List view"></button>
+        </div>
+        <button id="more" data-icon="plus" title="Add books" aria-label="Add books"></button>
+      </div>
       <div id="grid"></div>
+      <div id="no-match" hidden>No matching books<button id="reset-filter">Clear filters</button></div>
     </div>
     <details><summary>Supported formats</summary><div id="formats"></div></details>
   </section>
@@ -84,7 +115,15 @@
       </aside>
       <div id="pages" tabindex="0" aria-label="Book pages"><div id="page-strip"></div></div>
     </div>
+    <div id="navigation">
+      <span id="chapter"></span>
+      <button id="previous" data-icon="arrow" aria-label="Previous page" title="Previous page"></button>
+      <input type="range" id="seek" aria-label="Jump to page" min="1" value="1">
+      <button id="next" data-icon="arrow" aria-label="Next page" title="Next page"></button>
+      <output id="percent" for="seek"></output>
+    </div>
   </section>
+  <div id="opening" role="status" hidden><i class="spinner"></i><span></span></div>
 </main>
 <div id="transfers" aria-label="Uploads"></div>
 <div id="toasts" role="status"></div>

@@ -14,13 +14,14 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import groupby
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from weakref import WeakValueDictionary
 
 import pymupdf
 
-from . import convert, db, reader
+from . import convert, db, reader, renderer
 from .convert import MUPDF_LOCK, ConversionError
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -669,10 +670,10 @@ def add_book(temp_path, filename, digest):
     return book_id
 
 
-def list_books():
+def list_books(ids=None):
     _ensure_db()
     with META_LOCK:
-        return db.list_books()
+        return db.list_books(ids)
 
 
 def _cache_tag(meta):
@@ -687,9 +688,14 @@ def _reader_folder(book_id, meta):
 
 def _read_book(operation, book_id, meta, *args):
     folder = _reader_folder(book_id, meta)
-    if reader.resolve_reader(folder, meta)[0] == "mupdf":
-        # Keep the cached MuPDF document on the thread that opened it.
-        return READER_WORKER.submit(operation, folder, meta, *args).result()
+    kind, filename = reader.resolve_reader(folder, meta)
+    if kind in ("mupdf", "images"):
+        if kind == "mupdf" and operation is reader.render_page and args == (0, reader.COVER_WIDTH):
+            cached = reader.cached_cover(folder, folder / filename)
+            if cached:
+                return cached[2]
+        descriptor = {"reader_kind": kind, "reader_file": filename}
+        return READER_WORKER.submit(renderer.worker.call, operation, folder, descriptor, *args).result()
     return operation(folder, meta, *args)
 
 
@@ -701,6 +707,17 @@ def render_page(book_id, cache_tag, number, width):
 
 def book_info(book_id, meta):
     return _read_book(reader.book_info, book_id, meta)
+
+
+def _compact_layout(info):
+    """Send runs of identical page sizes when smaller than the original list."""
+    sizes = info["sizes"]
+    runs = []
+    for size, group in groupby(sizes):
+        runs.append([sum(1 for _ in group), *size])
+        if len(runs) > max(1, len(sizes) // 2):
+            return info
+    return {"size_runs": runs, "pages": len(sizes), "toc": info["toc"]}
 
 
 def page_words(book_id, meta, number):
@@ -905,8 +922,10 @@ def _restore_export(book_id, fmt, out):
 
 
 def _release_reader(book_id):
-    """Close the open document, on the thread that owns it, so Windows lets its files change."""
-    if READER_WORKER.submit(reader.release, book_path(book_id)).result(timeout=10) is False:
+    """Release the child document and the main process's search and DjVu handles."""
+    folder = book_path(book_id)
+    READER_WORKER.submit(renderer.worker.call, reader.release, folder).result(timeout=10)
+    if reader.release(folder) is False:
         raise OSError("Book is still being searched.")
 
 
@@ -1076,6 +1095,11 @@ class Handler(BaseHTTPRequestHandler):
         if method == "PUT" and parts == ["api", "settings"]:
             return self.update_settings()
         if method == "GET" and parts == ["api", "books"]:
+            if "ids" in query:
+                ids = query["ids"].split(",")
+                if len(ids) > 100 or not all(BOOK_ID.fullmatch(item) for item in ids):
+                    raise ValueError("Invalid book list")
+                return self.send(200, {"books": list_books(ids), "now": time.time()})
             return self.send(200, {
                 "books": list_books(),
                 "formats": sorted(convert.UPLOAD_EXTS),
@@ -1101,6 +1125,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send(404, {"error": "not found"})
 
     def route_book(self, method, book_id, rest, query):
+        if method == "POST" and rest == ["close"]:
+            meta = read_meta(book_id)
+            folder = _reader_folder(book_id, meta)
+            READER_WORKER.submit(renderer.worker.close_book, folder)
+            return self.send(200, {"ok": True})
+
         if method == "DELETE" and not rest:
             return self.delete_book(book_id)
 
@@ -1232,7 +1262,10 @@ class Handler(BaseHTTPRequestHandler):
                     db.set_progress(book_id, meta.get("progress", 0), touch_opened=True)
                     meta = read_meta(book_id)
             if not rest:
-                return self.send(200, {**meta, **book_info(book_id, meta)})
+                info = book_info(book_id, meta)
+                if query.get("compact") == "1":
+                    info = _compact_layout(info)
+                return self.send(200, {**meta, **info})
             if rest == ["search"]:
                 needle = query.get("q", "").strip()
                 return self.send(200, search(book_id, meta, needle) if needle else [])
@@ -1400,6 +1433,9 @@ class LocalServer(ThreadingHTTPServer):
             super().server_close()
         finally:
             if self.library_lock is not None:
+                if not STOPPING.is_set():
+                    READER_WORKER.submit(renderer.worker.close).result()
+                render_page.cache_clear()
                 self.library_lock.close()
                 self.library_lock = None
 

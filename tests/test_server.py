@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import pymupdf
 
-from bookforge import __main__ as cli, convert, db, reader, server
+from bookforge import __main__ as cli, convert, db, reader, renderer, server
 from bookforge.__main__ import already_running
 
 
@@ -94,6 +94,25 @@ class ServerTests(unittest.TestCase):
         for _ in range(100):
             self.assertEqual(self.request("GET", "/api/books")[0], 200)
         self.assertEqual(len(db._conns), 1)
+
+    def test_poll_selected_jobs_and_compact_page_sizes(self):
+        first = self.upload(self.pdf())[1]["id"]
+        second = self.upload(self.pdf() + b"\n")[1]["id"]
+        self.wait_for(first, "ready")
+        self.wait_for(second, "ready")
+        db.upsert_export(first, "pdf", status="queued")
+        status, data = self.request("GET", f"/api/books?ids={first}")
+        self.assertEqual(status, 200)
+        self.assertEqual([book["id"] for book in data["books"]], [first])
+        self.assertEqual(data["books"][0]["exports"]["pdf"]["status"], "queued")
+        self.assertEqual(self.request("GET", "/api/books?ids=invalid")[0], 400)
+        path = f"/api/books/{first}"
+        compact = self.request("GET", path + "?compact=1")[1]
+        self.assertEqual([size for count, *size in compact["size_runs"] for _ in range(count)],
+                         self.request("GET", path)[1]["sizes"])
+        mixed = {"toc": [], "sizes": [[300, 400], [400, 300]]}
+        with mock.patch.object(server, "book_info", return_value=mixed):
+            self.assertEqual(self.request("GET", path + "?compact=1")[1]["sizes"], mixed["sizes"])
 
     def test_json_errors_and_no_second_response(self):
         for error in (pymupdf.FileDataError("bad PDF"), RuntimeError("render failed"),
@@ -521,17 +540,25 @@ class ServerTests(unittest.TestCase):
         book_id = added["id"]
         path = f"/api/books/{book_id}"
         self.wait_for(book_id, "ready")
-        with mock.patch.object(reader, "_open_mupdf", wraps=reader._open_mupdf) as open_document:
-            status, details = self.request("GET", path)
-            self.assertEqual(status, 200)
-            self.assertEqual(len(details["sizes"]), 3201)
-            status, png = self.request("GET", path + "/page/1799?w=3000")
-            self.assertEqual(status, 200)
-            width, height = struct.unpack_from(">II", png, 16)
-            self.assertLessEqual(width * height, reader.MAX_RENDER_PIXELS * 1.002)
-            self.assertEqual(self.request("GET", path + "/text/1799")[1][0][-1], "Distant page test")
-            self.assertEqual(self.request("GET", path + "/page/3200")[0], 200)
-            open_document.assert_called_once()
+        status, details = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(details["sizes"]), 3201)
+        process = renderer.worker.process
+        status, png = self.request("GET", path + "/page/1799?w=3000")
+        self.assertEqual(status, 200)
+        width, height = struct.unpack_from(">II", png, 16)
+        self.assertLessEqual(width * height, reader.MAX_RENDER_PIXELS * 1.002)
+        self.assertEqual(self.request("GET", path + "/text/1799")[1][0][-1], "Distant page test")
+        self.assertEqual(self.request("GET", path + "/page/3200")[0], 200)
+        self.assertIs(process, renderer.worker.process)
+        process.kill()
+        process.wait(timeout=5)
+        self.assertEqual(self.request("GET", path + "/page/1800")[0], 200)
+        self.assertIsNot(process, renderer.worker.process)
+        replacement = renderer.worker.process
+        self.assertEqual(self.request("POST", path + "/close", headers=self.mutation)[0], 200)
+        replacement.wait(timeout=5)
+        self.assertIsNone(renderer.worker.process)
         folder = server.book_path(book_id)
         self.assertEqual(self.request("DELETE", path, headers=self.mutation)[0], 200)
         self.assertFalse(folder.exists())

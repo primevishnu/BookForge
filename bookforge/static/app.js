@@ -7,6 +7,7 @@ function el(tag, props = {}, ...children) {
 }
 
 const paths = {
+  arrow: "M4 12h16m-6-6 6 6-6 6",
   books: "M3 4h4v16H3zM10 4h3v16h-3zM15 5l4-1 3 15-4 1zM3 8h4",
   panel: "M3 4h18v16H3zM9 4v16", plus: "M5 12h14M12 5v14", minus: "M5 12h14",
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6",
@@ -39,8 +40,10 @@ function toast(message, error = false) {
   setTimeout(() => item.remove(), error ? 9000 : 3500);
 }
 async function api(path, options = {}) {
-  const response = await fetch("/api/" + path, {headers: {"X-BookForge":"1"}, ...options});
-  const data = await response.json();
+  const response = await fetch("/api/" + path, {
+    headers: {"X-BookForge":"1"}, signal: AbortSignal.timeout(120000), ...options
+  });
+  const data = await response.json().catch(() => { throw new Error("BookForge lost the connection. Try again."); });
   if (!response.ok) throw new Error(data.error || response.statusText);
   return data;
 }
@@ -57,7 +60,7 @@ const DEFAULT_EXPORT_FORMATS = [
   {id:"cbz", label:"CBZ", ext:".cbz", desc:"Comic book archive"}
 ];
 
-let books = [], exportFormats = DEFAULT_EXPORT_FORMATS, shown = "", timer, clockTimer, clockOffset = 0, revision = 0, offline = false;
+let books = [], exportFormats = DEFAULT_EXPORT_FORMATS, timer, clockTimer, clockOffset = 0, revision = 0, offline = false;
 let book = null, convertBookId = null, zoom = 0, current = 0, anchorPage = 0, scrollOffset = 0, hits = [], bookmarks = [], saveTimer;
 let opening = 0, searching = 0, bookmarksReq = 0, restoring = false, pendingBookmarkPage = 0, lastPagesWidth = 0;
 let unsupported = {}, supported = null;
@@ -112,18 +115,25 @@ async function loadSettings() {
 }
 loadSettings();
 
-async function refresh() {
+async function refresh(ids = null) {
   clearTimeout(timer);
   const request = ++revision;
   try {
-    const data = await api("books");
+    const partial = ids && ids.length <= 100;
+    const data = await api(partial ? "books?ids=" + ids.join(",") : "books");
     if (request !== revision) return;
+    if (partial && data.books.length !== ids.length) return refresh();
     offline = false;
     if (typeof data.now === "number") clockOffset = data.now - Date.now() / 1000;
     if (Array.isArray(data.exportFormats) && data.exportFormats.length) exportFormats = data.exportFormats;
     const before = new Map(books.map(b => [b.id, b]));
     for (const b of data.books) {
       const prior = before.get(b.id);
+      if (prior && unsaved.has(b.id)) {
+        b.progress = prior.progress;
+        b.scroll_offset = prior.scroll_offset;
+        b.zoom = prior.zoom;
+      }
       if (prior && prior.status !== b.status && b.status === "failed") toast(b.name + ": " + b.error, true);
       if (prior) {
         const prevExports = getExports(prior), nextExports = getExports(b);
@@ -136,15 +146,22 @@ async function refresh() {
         }
       }
     }
-    books = data.books;
-    supported = new Set(data.formats);
-    unsupported = data.unsupported || {};
-    $("formats").textContent = data.formats.map(f => "." + f).join("  ");
+    if (partial) {
+      const updates = new Map(data.books.map(b => [b.id, b]));
+      books = books.map(b => updates.get(b.id) || b);
+    } else {
+      books = data.books;
+      supported = new Set(data.formats);
+      unsupported = data.unsupported || {};
+      $("formats").textContent = data.formats.map(f => "." + f).join("  ");
+    }
     drawLibrary();
     updateReaderConvertButton();
     if (convertDialog.open && convertBookId) syncConvertDialog();
-    const active = books.some(b => busy(b) || activeExports(b).length > 0);
-    if (active) timer = setTimeout(refresh, 1000);
+    const jobs = books.filter(b => busy(b) || Object.values(getExports(b)).some(expBusy)).map(b => b.id);
+    const active = jobs.length > 0;
+    if (active) timer = setTimeout(() => refresh(jobs), document.hidden ? 5000 : 1000);
+    else if (partial) timer = setTimeout(refresh, 0);
     if (active && !clockTimer) clockTimer = setInterval(tickClocks, 1000);
     else if (!active && clockTimer) { clearInterval(clockTimer); clockTimer = null; }
   } catch (error) {
@@ -217,22 +234,98 @@ function tickClocks() {
   }
 }
 const rowCache = new Map();
+function reconcileRows(parent, nodes) {
+  const keep = new Set(nodes);
+  for (const row of [...parent.children]) {
+    if (!keep.has(row)) row.remove();
+  }
+  let next = parent.firstElementChild;
+  for (const node of nodes) {
+    if (node === next) next = next.nextElementSibling;
+    else parent.insertBefore(node, next);
+  }
+}
+const titles = new Intl.Collator(undefined, {numeric:true, sensitivity:"base"});
+const displayTitle = b => b.name.replace(/\.(?:kepub\.epub|fb2\.zip|[a-z0-9]+)$/i, "")
+  .replace(/\s*\([^()]*\b(?:z-library|1lib|z-lib)\.[^()]*\)\s*$/i, "").trim() || b.name;
+const hasRead = b => !!(b.last_opened || b.progress || b.scroll_offset);
+const finished = b => hasRead(b) && b.pages > 1 && b.progress >= b.pages - 1;
+function readPercent(b) {
+  if (!b.pages || !hasRead(b)) return 0;
+  if (finished(b)) return 100;
+  return Math.min(99, Math.floor(100 * (b.progress + (b.scroll_offset || 0)) / b.pages));
+}
+function matchesCollection(b) {
+  if ($("collection").value === "all") return true;
+  if (b.status !== "ready") return false;
+  switch ($("collection").value) {
+    case "reading": return hasRead(b) && !finished(b);
+    case "unread": return !hasRead(b);
+    case "finished": return finished(b);
+    case "exports": return readyExports(b).length > 0;
+  }
+}
+function coverUrl(b) {
+  return "/api/books/" + b.id + "/page/0?w=480&v=" + (b.conv_updated || b.added);
+}
+function showResume(visible) {
+  const recent = visible && books.reduce((best, b) => {
+    if (b.status !== "ready" || !hasRead(b) || finished(b)) return best;
+    return !best || b.last_opened > best.last_opened ? b : best;
+  }, null);
+  $("resume").hidden = !recent;
+  if (!recent) return;
+  const percent = readPercent(recent);
+  const position = "Page " + (recent.progress + 1).toLocaleString() + " of " + recent.pages.toLocaleString();
+  const key = [recent.id, recent.conv_updated, position, percent].join("/");
+  if ($("resume").dataset.key === key) return;
+  $("resume").dataset.key = key;
+  $("resume-cover").src = coverUrl(recent);
+  $("resume-title").textContent = displayTitle(recent);
+  $("resume-position").textContent = position + " · " + percent + "% read";
+  $("resume-progress").value = percent;
+  $("resume-open").onclick = () => openBook(recent.id);
+}
+
+function setView(mode) {
+  const compact = mode === "list";
+  $("grid").classList.toggle("compact", compact);
+  $("list-view").setAttribute("aria-pressed", compact);
+  $("grid-view").setAttribute("aria-pressed", !compact);
+  localStorage.setItem("view", compact ? "list" : "grid");
+}
+setView(localStorage.getItem("view"));
+$("grid-view").onclick = () => setView("grid");
+$("list-view").onclick = () => setView("list");
+$("sort").value = localStorage.getItem("sort") || "added";
+$("sort").onchange = () => {
+  localStorage.setItem("sort", $("sort").value);
+  drawLibrary();
+};
+$("collection").onchange = drawLibrary;
+$("reset-filter").onclick = () => $("home").click();
+
 function drawLibrary() {
   const needle = $("filter").value.trim().toLowerCase();
-  const list = books.filter(b => b.name.toLowerCase().includes(needle));
+  const list = books.filter(b => (!needle || b.name.toLowerCase().includes(needle)) && matchesCollection(b));
+  switch ($("sort").value) {
+    case "title": list.sort((a,b) => titles.compare(displayTitle(a), displayTitle(b))); break;
+    case "recent": list.sort((a,b) => (b.last_opened || 0) - (a.last_opened || 0)); break;
+    case "progress": list.sort((a,b) => readPercent(b) - readPercent(a)); break;
+  }
   const convJobs = [];
   for (const b of books) {
     for (const exp of activeExports(b)) convJobs.push({b, exp});
   }
-  const signature = JSON.stringify([list, convJobs.map(j => [j.b.id, j.exp]), needle, books.length, book?.id, exportFormats.map(f => f.id)]);
-  if (shown === signature) return;
-  shown = signature;
-  $("home").classList.toggle("active", !book && !needle);
+  const unfiltered = !needle && $("collection").value === "all";
+  $("home").classList.toggle("active", !book && unfiltered);
   $("count").textContent = books.length;
   const rows = [], usedRows = new Set();
   const appendSection = (name, group, render) => {
     if (!group.length) return;
-    rows.push(el("h2", {}, name));
+    usedRows.add(name);
+    if (!rowCache.has(name)) rowCache.set(name, {node:el("h2", {}, name)});
+    rows.push(rowCache.get(name).node);
     for (const item of group) {
       // Keep rows that have not changed, so a poll only touches the ones that did.
       const b = item.b || item, key = b.id + (item.exp ? "/" + item.exp.format : "");
@@ -246,7 +339,7 @@ function drawLibrary() {
   const clampPct = v => Math.max(0, Math.min(100, Math.round(v)));
   const bookRow = b => {
     const tip = b.status === "converting" ? convSummary(b) : (b.error || b.status);
-    const children = [el("i", {className:"dot"}), el("span", {className:"row-name"}, b.name)];
+    const children = [el("i", {className:"dot"}), el("span", {className:"row-name"}, displayTitle(b))];
     if (b.status === "converting") {
       if (hasPercent(b)) children.push(el("small", {className:"row-pct"}, clampPct(b.conv_percent) + "%"));
       else if (bookStarted(b) !== null) {
@@ -291,14 +384,15 @@ function drawLibrary() {
   appendSection("Ready", list.filter(b => b.status === "ready"), bookRow);
   if (!list.length) rows.push(el("p", {}, needle ? "No matching books" : "No books yet"));
   for (const key of rowCache.keys()) if (!usedRows.has(key)) rowCache.delete(key);
-  $("list").replaceChildren(...rows);
+  reconcileRows($("list"), rows);
   $("library").hidden = !!book;
   $("empty").hidden = !!books.length;
   $("shelf").hidden = !books.length;
-  $("heading").textContent = needle ? "Search results" : "All books";
+  $("heading").textContent = needle ? "Search results" : "Bookshelf";
   if (!book) {
-    if (!list.length) $("grid").replaceChildren("No matching books");
-    else patchGrid(list);
+    showResume(unfiltered);
+    $("no-match").hidden = !!list.length;
+    patchGrid(list);
   }
 }
 
@@ -310,32 +404,32 @@ function patchGrid(list) {
   }
   const nodes = list.map(b => {
     const prev = existing.get(b.id);
+    const key = [b.status, b.conv_updated, b.progress, b.scroll_offset, b.last_opened,
+      b.warning, b.error, JSON.stringify(b.exports)].join("|");
+    if (prev?.dataset.key === key) return prev;
+    let node = prev;
     if (prev && b.status === "converting" && prev.dataset.status === "converting") {
       updateConvertingCard(prev, b);
-      return prev;
-    }
-    if (prev && b.status === "ready" && prev.dataset.status === "ready") {
+    } else if (prev && b.status === "ready" && prev.dataset.status === "ready" && prev.dataset.cover === coverUrl(b)) {
       updateReadyCardExports(prev, b);
-      return prev;
-    }
-    return card(b);
+    } else node = card(b);
+    node.dataset.key = key;
+    return node;
   });
-  const sameOrder = nodes.length === grid.children.length && nodes.every((n, i) => n === grid.children[i]);
-  if (!sameOrder) grid.replaceChildren(...nodes);
+  reconcileRows(grid, nodes);
 }
 
 function readyStatusText(b) {
   const pagesLabel = b.pages === 1 ? " page" : " pages";
   let text = `${b.format.toUpperCase()} · ${b.pages.toLocaleString()}${pagesLabel}`;
-  if (typeof b.progress === "number" && b.progress > 0 && b.pages > 1) {
-    const pageNum = Math.min(b.pages, b.progress + 1);
-    const pct = Math.max(1, Math.min(100, Math.round((pageNum / b.pages) * 100)));
-    text += ` · ${pct}% read`;
-  }
+  if (hasRead(b) && b.pages > 1) text += finished(b) ? " · Finished" : " · " + readPercent(b) + "% read";
   return text;
 }
 
 function updateReadyCardExports(node, b) {
+  const meter = node.querySelector(".read-meter");
+  meter.hidden = !hasRead(b) || b.pages < 2;
+  meter.value = readPercent(b);
   const statusEl = node.querySelector(".status");
   if (statusEl) statusEl.textContent = readyStatusText(b);
   const warning = node.querySelector(".card-warning");
@@ -458,7 +552,8 @@ function card(b) {
   const actions = el("div", {className:"actions"});
   if (ready) {
     cover.onclick = () => openBook(b.id);
-    cover.append(el("img", {src:`/api/books/${b.id}/page/0?w=340`, alt:"Open " + b.name, loading:"lazy"}));
+    cover.append(el("img", {src:coverUrl(b), alt:"Open " + b.name, loading:"lazy", decoding:"async"}),
+      el("progress", {className:"read-meter", max:100, ariaLabel:"Reading progress"}));
     actions.append(
       el("button", {onclick:cover.onclick}, "Read"),
       el("button", {className:"convert-btn", type:"button", title:"Convert & export", onclick:() => openConvert(b.id)}, icon("convert"), el("span", {}, "Convert"))
@@ -507,8 +602,9 @@ function card(b) {
       : (b.error || b.status + "…");
   const extra = ready ? [el("div", {className:"card-warning", hidden:true}), el("div", {className:"card-exports", hidden:true})] : [];
   const node = el("article", {className:"card " + b.status, id:b.id}, cover,
-    el("strong", {title:b.name}, b.name), el("div", {className:"status"}, info), ...extra, actions);
+    el("strong", {title:b.name}, displayTitle(b)), el("div", {className:"status"}, info), ...extra, actions);
   node.dataset.status = b.status;
+  if (ready) node.dataset.cover = coverUrl(b);
   if (b.status === "converting") updateConvertingCard(node, b);
   if (ready) updateReadyCardExports(node, b);
   return node;
@@ -853,6 +949,50 @@ addEventListener("drop", e => {
 const PAGE_GAP = 16, PAGE_PADDING = 16, PAGE_OVERSCAN = 500, MAX_SCROLL_HEIGHT = 16_000_000;
 const viewport = $("pages"), pageStrip = $("page-strip"), mountedPages = new Map();
 let pageLayout = [], scrollScale = 1, scrollFrame = 0, activePageLoads = 0;
+let chapters = [], chapterButton, seekPreview = false, openController;
+const textCache = new Map(), searchCache = new Map();
+
+function remember(cache, key, value, limit) {
+  cache.set(key, value);
+  if (cache.size > limit) cache.delete(cache.keys().next().value);
+}
+
+function updateNavigation(index, preview = false) {
+  if (!book) return;
+  const number = index + 1;
+  const percent = number === pageLayout.length ? 100 : Math.floor(100 * index / pageLayout.length);
+  const chapter = chapters.findLast(entry => entry.page <= number);
+  const label = chapter?.title || displayTitle(book);
+  $("chapter").textContent = preview ? "Page " + number.toLocaleString() + " · " + label : label;
+  $("chapter").title = label;
+  $("percent").textContent = percent + "%";
+  $("seek").value = number;
+  $("seek").setAttribute("aria-valuetext", "Page " + number + " of " + pageLayout.length);
+  $("seek").style.setProperty("--read", (index / Math.max(1, pageLayout.length - 1)) * 100 + "%");
+  if (preview) return;
+  $("previous").disabled = index === 0;
+  $("next").disabled = index >= pageLayout.length - 1;
+  if (chapterButton !== chapter?.button) {
+    chapterButton?.removeAttribute("aria-current");
+    chapterButton = chapter?.button;
+    chapterButton?.setAttribute("aria-current", "location");
+  }
+}
+$("seek").oninput = () => {
+  seekPreview = true;
+  updateNavigation($("seek").valueAsNumber - 1, true);
+};
+$("seek").onchange = () => {
+  seekPreview = false;
+  go($("seek").valueAsNumber - 1);
+  updateNavigation(current);
+};
+$("seek").onpointercancel = $("seek").onblur = () => {
+  seekPreview = false;
+  updateNavigation(current);
+};
+$("previous").onclick = () => go(current - 1);
+$("next").onclick = () => go(current + 1);
 
 function pageAt(offset) {
   let low = 0, high = pageLayout.length - 1;
@@ -864,20 +1004,58 @@ function pageAt(offset) {
 }
 
 async function openBook(id) {
-  const request = ++opening;
+  openController?.abort();
+  $("opening").hidden = true;
   if (book?.id === id) {
     if (narrow.matches) sidebar(false);
     $("pages").focus();
     return;
   }
+  const request = ++opening;
+  openController = new AbortController();
+  const loading = setTimeout(() => {
+    $("opening").querySelector("span").textContent = "Opening " + (books.find(b => b.id === id)?.name || "book") + "…";
+    $("opening").hidden = false;
+  }, 180);
   let next;
-  try { next = await api("books/" + id); }
-  catch (error) { if (request === opening) toast(error.message, true); return; }
+  try {
+    const signal = AbortSignal.any([openController.signal, AbortSignal.timeout(120000)]);
+    next = await api("books/" + id + "?compact=1", {signal});
+    if (next.size_runs) {
+      next.sizes = new Array(next.pages);
+      let index = 0;
+      for (const [count, w, h] of next.size_runs) {
+        next.sizes.fill([w, h], index, index + count);
+        index += count;
+      }
+      if (index !== next.pages) throw new Error("Incomplete page list. Reopen this book.");
+    }
+    if (!next.sizes?.length || next.sizes.some(size => !Array.isArray(size) ||
+        !Number.isFinite(size[0]) || !Number.isFinite(size[1]) || size[0] <= 0 || size[1] <= 0)) {
+      throw new Error("The book has invalid page dimensions. Try adding another copy.");
+    }
+  } catch (error) {
+    if (request === opening && error.name !== "AbortError") toast(error.message, true);
+    return;
+  } finally {
+    clearTimeout(loading);
+    if (request === opening) $("opening").hidden = true;
+  }
   if (request !== opening) return;
   persist();
   restoring = true;
   clearTimeout(saveTimer);
+  const entry = books.find(b => b.id === id);
+  if (entry && unsaved.has(id)) {
+    next.progress = entry.progress;
+    next.scroll_offset = entry.scroll_offset;
+    next.zoom = entry.zoom;
+  }
   book = next;
+  if (entry) entry.last_opened = next.last_opened;
+  textCache.clear();
+  searchCache.clear();
+  seekPreview = false;
   searching++;
   bookmarks = [];
   closeBookmarkForm();
@@ -889,16 +1067,28 @@ async function openBook(id) {
   scrollOffset = clamp01(typeof book.scroll_offset === "number" ? book.scroll_offset : 0);
   $("library").hidden = true;
   $("reader").hidden = false;
-  $("title").textContent = book.name;
+  $("title").textContent = displayTitle(book);
   $("total").textContent = "/ " + book.sizes.length;
   $("page").max = book.sizes.length;
+  $("seek").max = book.sizes.length;
+  $("navigation").hidden = book.sizes.length < 2;
   updateReaderConvertButton();
   $("results").replaceChildren();
   $("query").value = "";
   renderBookmarks();
-  $("toc").replaceChildren(...book.toc.map(([level, title, page]) =>
-    el("button", { textContent: title, style: `padding-left:${(level - 1) * 12}px`, onclick: () => go(page - 1) })));
-  if (!book.toc.length) $("toc").textContent = "No table of contents";
+  $("toc").replaceChildren();
+  chapters = [];
+  const toc = document.createDocumentFragment();
+  for (const [level, title, page] of book.toc) {
+    if (!Number.isInteger(page) || page < 1 || page > book.sizes.length) continue;
+    const button = el("button", {textContent: title, onclick: () => go(page - 1)});
+    button.style.paddingLeft = Math.min(5, Math.max(0, level - 1)) * 12 + 8 + "px";
+    toc.append(button);
+    chapters.push({title, page, button});
+  }
+  chapters.sort((a,b) => a.page - b.page);
+  $("toc").append(toc);
+  if (!chapters.length) $("toc").textContent = "No table of contents";
   $("side").hidden = true;
   $("zoom-fit").textContent = zoom ? Math.round(zoom * 100) + "%" : "Fit";
   layout(scrollOffset);
@@ -906,7 +1096,7 @@ async function openBook(id) {
   updateBookmarkButton();
   loadBookmarks(book.id);
   requestAnimationFrame(() => requestAnimationFrame(() => {
-    if (request === opening) restoring = false;
+    if (book === next) restoring = false;
   }));
   if (book.warning) toast(book.name + ": " + book.warning, true);
   $("pages").focus();
@@ -965,7 +1155,7 @@ function syncPages() {
       page = {node, started: false};
       mountedPages.set(i, page);
     }
-    page.node.style.top = `${pageTop + (viewport.scrollTop - top)}px`;
+    if (scrollScale !== 1 || !page.node.style.top) page.node.style.top = pageTop + (viewport.scrollTop - top) + "px";
     next = page.node;
   }
   loadNearbyPages();
@@ -979,7 +1169,9 @@ function loadNearbyPages() {
     page.started = true;
     page.controller = new AbortController();
     activePageLoads++;
-    loadPage(index, page, book.id).finally(() => {
+    loadPage(index, page, book.id).catch(error => {
+      if (page.node.isConnected) toast("Page " + (index + 1) + ": " + error.message, true);
+    }).finally(() => {
       page.controller = null;
       activePageLoads--;
       loadNearbyPages();
@@ -993,7 +1185,8 @@ async function loadPage(index, page, id) {
   const pixels = Math.min(3000, Math.round(width * (devicePixelRatio || 1)));
   let imageUrl;
   try {
-    const response = await fetch(`/api/books/${id}/page/${index}?w=${pixels}`, {signal});
+    const response = await fetch("/api/books/" + id + "/page/" + index + "?w=" + pixels + "&v=" + book.conv_updated,
+      {signal: AbortSignal.any([signal, AbortSignal.timeout(120000)])});
     if (!response.ok) throw new Error("Page image unavailable");
     const blob = await response.blob();
     if (signal.aborted) return;
@@ -1016,7 +1209,14 @@ async function loadPage(index, page, id) {
   } finally {
     if (imageUrl) URL.revokeObjectURL(imageUrl);
   }
-  const lines = await api(`books/${id}/text/${index}`, {signal}).catch(() => []);
+  if (book.reader_kind === "images") return;
+  let lines = textCache.get(index);
+  if (!lines) {
+    try {
+      lines = await api("books/" + id + "/text/" + index, {signal: AbortSignal.any([signal, AbortSignal.timeout(30000)])});
+      if (!signal.aborted && lines.length <= 2000) remember(textCache, index, lines, 12);
+    } catch { return; } // The page image is still usable without a text layer.
+  }
   if (signal.aborted || !lines.length) return;
   const layer = el("div", {className: "layer"});
   const spans = lines.map(([x, y, w, h, text]) => {
@@ -1025,7 +1225,7 @@ async function loadPage(index, page, id) {
     span.dataset.width = w * scale;
     return span;
   });
-  layer.append(...spans);
+  for (const span of spans) layer.append(span);
   node.append(layer);
   // Stretch each line to the width of the printed one so selection lines up.
   const natural = spans.map(s => s.offsetWidth);
@@ -1067,9 +1267,13 @@ function go(index, offset = 0, silent = false) {
 
 function track(silent = false) {
   if (!book || !pageLayout.length) return;
+  const previous = current;
   current = pageAt(viewport.scrollTop * scrollScale + viewport.clientHeight / 3 - PAGE_PADDING);
-  if (document.activeElement !== $("page")) $("page").value = current + 1;
-  updateBookmarkButton();
+  if (previous !== current || silent || $("page").valueAsNumber !== current + 1) {
+    if (document.activeElement !== $("page")) $("page").value = current + 1;
+    if (!seekPreview) updateNavigation(current);
+    updateBookmarkButton();
+  }
   syncPages();
   if (silent === true || restoring) return;
   updateAnchor();
@@ -1225,9 +1429,17 @@ async function removeBookmark(bid) {
 
 function closeBook() {
   opening++;
+  openController?.abort();
+  $("opening").hidden = true;
+  chapterButton = null;
+  chapters = [];
+  $("toc").replaceChildren();
+  textCache.clear();
+  searchCache.clear();
   searching++;
   bookmarksReq++;
   persist();
+  if (book) api("books/" + book.id + "/close", {method:"POST"}).catch(() => {});
   restoring = false;
   clearPages();
   pageLayout = [];
@@ -1255,11 +1467,18 @@ function setZoom(value) {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(persist, 500);
 }
-$("home").onclick = () => { $("filter").value = ""; closeBook(); };
+$("home").onclick = () => {
+  $("filter").value = "";
+  $("collection").value = "all";
+  closeBook();
+};
 $("back").onclick = closeBook;
 $("toggle-side").onclick = () => {
   $("side").hidden = !$("side").hidden;
-  if (!$("side").hidden) $("query").focus();
+  if (!$("side").hidden) {
+    chapterButton?.scrollIntoView({block:"nearest"});
+    $("query").focus({preventScroll:true});
+  }
 };
 $("toolbar-bookmark").onclick = openBookmarkForm;
 $("bookmark-add").onclick = openBookmarkForm;
@@ -1295,9 +1514,12 @@ $("search").onsubmit = async event => {
   event.preventDefault();
   const needle = $("query").value.trim(), request = ++searching;
   $("results").textContent = needle ? "Searching…" : "";
+  hits = [];
+  for (const {node} of mountedPages.values()) node.querySelectorAll(".hit").forEach(hit => hit.remove());
   try {
-    const found = needle ? await api(`books/${book.id}/search?q=${encodeURIComponent(needle)}`) : [];
+    const found = needle ? searchCache.get(needle) || await api("books/" + book.id + "/search?q=" + encodeURIComponent(needle)) : [];
     if (request !== searching) return;
+    if (needle) remember(searchCache, needle, found, 6);
     hits = found;
     $("results").replaceChildren(...hits.map(hit => el("button", {
       onclick: () => go(hit.page, Math.max(0, hit.rect[1] * pageLayout[hit.page].scale - 100))
@@ -1306,7 +1528,10 @@ $("search").onsubmit = async event => {
     for (const {node} of mountedPages.values()) {
       if (node.querySelector("img")) drawHits(node);
     }
-  } catch (error) { if (request === searching) $("results").textContent = error.message; }
+  } catch (error) {
+    if (request === searching) $("results").replaceChildren(error.message,
+      el("button", {onclick: () => $("search").requestSubmit()}, "Retry search"));
+  }
 };
 $("query").oninput = () => { if (!$("query").value) $("search").requestSubmit(); };
 let resizeTimer;

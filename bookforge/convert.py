@@ -8,6 +8,7 @@ import os
 import queue
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -1310,6 +1311,45 @@ def to_epub(src, out, on_progress=None, cancel_event=None):
         _run_job("convert._to_epub", out.parent, src, out, on_progress=on_progress, cancel_event=cancel_event)
 
 
+def _png_chunk(kind, data):
+    crc = zlib.crc32(data, zlib.crc32(kind))
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+
+def encode_page(pix, *, archive=False):
+    """Lossless PNG for opaque RGB pages. Compress a scanline at a time without a full filtered copy."""
+    if pix.n != 3 or pix.alpha or pix.stride != pix.width * 3:
+        return pix.tobytes("png")
+    samples = pix.samples_mv
+    stride = pix.stride
+    color_type = 2  # RGB
+    if archive:
+        # For monochrome book pages, store one channel only if all three are identical.
+        step = max(1, len(samples) // 3000) * 3
+        probe = samples[::step]
+        if probe != samples[1::step] or probe != samples[2::step]:
+            return pix.tobytes("png")
+        rgb = pix.samples
+        gray = rgb[::3]
+        if gray != rgb[1::3] or gray != rgb[2::3]:
+            return pix.tobytes("png")
+        del rgb
+        samples = memoryview(gray)
+        stride = pix.width
+        color_type = 0
+    header = struct.pack(">IIBBBBB", pix.width, pix.height, 8, color_type, 0, 0, 0)
+    resolution = struct.pack(">IIB", round(pix.xres / 0.0254), round(pix.yres / 0.0254), 1)
+    compressor = zlib.compressobj(4 if archive else 2)
+    compressed = bytearray()
+    for start in range(0, len(samples), stride):
+        # Filter 0 stores original pixels and skips a per-pixel predictor on the local display path.
+        compressed.extend(compressor.compress(b"\0" + samples[start:start + stride]))
+    compressed.extend(compressor.flush())
+    return b"".join((b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", header),
+                     _png_chunk(b"pHYs", resolution), _png_chunk(b"IDAT", compressed),
+                     _png_chunk(b"IEND", b"")))
+
+
 def _page_png(page):
     """One page of an image file at its own resolution."""
     info = max(page.get_image_info(), key=lambda i: i["width"] * i["height"])
@@ -1401,7 +1441,7 @@ def _render_mupdf_to_cbz(src, out, filetype=None, on_progress=None, cancel_event
                 _check_cancel(cancel_event)
                 page = doc[idx]
                 zoom = min(target_width / max(page.rect.width, 1), 6000 / max(page.rect.height, 1))
-                png = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False).tobytes("png")
+                png = encode_page(page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False), archive=True)
                 zf.writestr(f"{idx + 1:0{digits}d}.png", png)
                 pct = start_pct + int(span * (idx + 1) / total)
                 _emit(on_progress, percent=pct, stage="Packing CBZ", done=idx + 1, total=total)

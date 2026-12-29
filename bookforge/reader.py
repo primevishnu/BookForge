@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -45,7 +46,7 @@ _MUPDF_FILETYPES = {
 }
 
 _CACHE_LOCK = threading.RLock()
-_INFO_CACHE = {}  # (path_str, mtime_ns, size) -> {"sizes": ..., "toc": ...}
+_INFO_CACHE = OrderedDict()  # (path_str, mtime_ns, size) -> {"sizes": ..., "toc": ...}
 # The active book's (file signature, MuPDF document), guarded by MUPDF_LOCK. Only the thread that
 # opened it may use or close it: the server does all its MuPDF reading on one thread.
 _OPEN_BOOK = None
@@ -68,7 +69,10 @@ def _cache_get(path):
     except OSError:
         return None
     with _CACHE_LOCK:
-        return _INFO_CACHE.get(key)
+        value = _INFO_CACHE.get(key)
+        if value is not None:
+            _INFO_CACHE.move_to_end(key)
+        return value
 
 
 def _cache_put(path, value):
@@ -77,9 +81,10 @@ def _cache_put(path, value):
     except OSError:
         return
     with _CACHE_LOCK:
-        if len(_INFO_CACHE) > 64:
-            _INFO_CACHE.clear()
         _INFO_CACHE[key] = value
+        _INFO_CACHE.move_to_end(key)
+        while len(_INFO_CACHE) > 32:
+            _INFO_CACHE.popitem(last=False)
 
 
 def resolve_reader(book_dir, meta):
@@ -212,11 +217,14 @@ def _save_cover(book_dir, target, page):
     return rect.width, rect.height, png
 
 
-def _load_cover(book_dir, target):
+def cached_cover(book_dir, target):
     try:
-        png, _, about = (Path(book_dir) / COVER_NAME).read_bytes().rpartition(b"\n")
+        path = Path(book_dir) / COVER_NAME
+        if path.is_symlink() or path.stat().st_size > 16 * 1024 * 1024:
+            return None
+        png, _, about = path.read_bytes().rpartition(b"\n")
         data = json.loads(about)
-        if data["key"] == _cover_key(target) and png:
+        if data["key"] == _cover_key(target) and png.startswith(b"\x89PNG\r\n\x1a\n"):
             return float(data["w"]), float(data["h"]), png
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -225,7 +233,7 @@ def _load_cover(book_dir, target):
 
 def _render_cover(book_dir, target, width):
     """Page 0 at up to COVER_WIDTH, from the saved cover if it is current."""
-    cover = _load_cover(book_dir, target)
+    cover = cached_cover(book_dir, target)
     with MUPDF_LOCK:
         if cover is None:
             with _open_unlocked(target) as doc:
@@ -786,7 +794,8 @@ def book_info(book_dir, meta):
                 sizes = []
                 for page in doc:
                     _check_cancel(None)
-                    sizes.append([round(page.rect.width, 1), round(page.rect.height, 1)])
+                    rect = page.rect
+                    sizes.append([round(rect.width, 1), round(rect.height, 1)])
             info = {
                 "sizes": sizes,
                 "toc": [[level, title, page] for level, title, page in doc.get_toc()],
@@ -819,7 +828,7 @@ def render_page(book_dir, meta, number, width):
             page = doc[number]
             rect = page.rect
             zoom = _render_scale(rect.width, rect.height, width)
-            return page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False).tobytes("png")
+            return convert.encode_page(page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False))
     if kind == "djvu":
         info = _djvu_metadata(target)
         if number >= len(info["sizes"]):
@@ -836,7 +845,7 @@ def render_page(book_dir, meta, number, width):
             page = doc[pages[number]["page"]]
             rect = page.rect
             zoom = min(1.0, _render_scale(rect.width, rect.height, width))
-            return page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False).tobytes("png")
+            return convert.encode_page(page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False))
     raise FileNotFoundError("Unknown reader kind")
 
 
@@ -849,8 +858,9 @@ def page_words(book_dir, meta, number):
         with _read_mupdf(target) as doc:
             page = doc[number]
             lines = {}
+            rotation = page.rotation_matrix
             for x0, y0, x1, y1, word, block, line, _ in page.get_text("words"):
-                box = pymupdf.Rect(x0, y0, x1, y1) * page.rotation_matrix
+                box = pymupdf.Rect(x0, y0, x1, y1) * rotation
                 entry = lines.setdefault((block, line), [box, []])
                 entry[0] |= box
                 entry[1].append(word)
@@ -868,7 +878,8 @@ def page_words(book_dir, meta, number):
 def _snippets(page, rects):
     """The text around each hit. The same as page.get_textbox(), which reparses the page every time."""
     chars = [(pymupdf.Rect(char["bbox"]), char["c"], number)
-             for number, line in enumerate(line for block in page.get_text("rawdict")["blocks"]
+             for number, line in enumerate(line for block in page.get_text(
+                 "rawdict", flags=pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]
                                            for line in block.get("lines", ()))
              for span in line["spans"] for char in span["chars"]]
     for rect in rects:

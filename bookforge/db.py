@@ -472,12 +472,18 @@ def migrate_json_library(library_dir) -> int:
     return migrated
 
 
-def list_books() -> list[dict]:
+def list_books(ids=None) -> list[dict]:
     """Return all books ordered by added DESC, each with a nested exports dict."""
     with _lock:
         conn = _get_conn()
-        book_rows = conn.execute("SELECT * FROM books ORDER BY added DESC, id ASC").fetchall()
-        exp_rows = conn.execute("SELECT * FROM exports ORDER BY book_id ASC, format ASC").fetchall()
+        params = tuple(ids or ())
+        placeholders = ",".join("?" for _ in params)
+        books_filter = f" WHERE id IN ({placeholders})" if ids is not None else ""
+        exports_filter = f" WHERE book_id IN ({placeholders})" if ids is not None else ""
+        book_rows = conn.execute(
+            "SELECT * FROM books" + books_filter + " ORDER BY added DESC, id ASC", params).fetchall()
+        exp_rows = conn.execute(
+            "SELECT * FROM exports" + exports_filter + " ORDER BY book_id ASC, format ASC", params).fetchall()
         by_book: dict[str, dict[str, dict]] = {}
         for row in exp_rows:
             by_book.setdefault(row["book_id"], {})[row["format"]] = _row_to_export(row)

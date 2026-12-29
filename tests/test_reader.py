@@ -103,6 +103,19 @@ class ReaderTests(unittest.TestCase):
 
     # -- reader kinds -------------------------------------------------------
 
+    def test_display_and_archive_png_preserve_every_pixel(self):
+        with convert.MUPDF_LOCK:
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 131, 157), False)
+            pix.clear_with(217)
+            for color in [(14, 14, 14), (14, 15, 14)]:
+                pix.set_pixel(29, 7, color)
+                for archive in (False, True):
+                    data = convert.encode_page(pix, archive=archive)
+                    result = pymupdf.Pixmap(data)
+                    if result.n == 1:
+                        result = pymupdf.Pixmap(pymupdf.csRGB, result)
+                    self.assertEqual(result.samples, pix.samples)
+
     def test_mupdf_books(self):
         for name, data in {"a.pdf": pdf(3), "a.epub": epub, "a.txt": MARK.encode()}.items():
             with self.subTest(name=name):
